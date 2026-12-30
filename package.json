@@ -1,0 +1,23 @@
+{
+  "name": "@solidredact/core",
+  "version": "0.1.0",
+  "description": "Zero-DOM, zero-network PDF 12-point X-Ray detector, Fail-Closed lexical validator, single-revision clean bitmap PDF writer, and image EXIF/Acropalypse/highlighter analyzer.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./pdf-lexer": "./src/pdf-lexer.mjs",
+    "./pdf-writer": "./src/pdf-writer.mjs",
+    "./xray-12": "./src/xray-12.mjs",
+    "./image-core": "./src/image-core.mjs",
+    "./sample-builder": "./src/sample-builder.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "forensics": "python forensics/verify_external.py"
+  },
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "node": ">=20"
+  }
+}
