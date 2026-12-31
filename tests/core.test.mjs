@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
+
+import { auditCleanRoom } from '../scripts/audit-clean-room.mjs';
 
 import {
   analyzeImageHighlighterCore,
@@ -42,19 +45,30 @@ function loadPdfjs(vendorDir) {
 const nodeInflate = (s) => { try { return new Uint8Array(zlib.inflateSync(s)); } catch { return null; } };
 const nodeDeflate = (s) => new Uint8Array(zlib.deflateSync(s));
 
-test('Clean-room static audit: zero DOM globals and zero network APIs in src/', () => {
+test('Clean-room static audit: zero DOM globals, network APIs, unsafe runtime, or GFS leakage in src/', () => {
   const srcDir = path.join(CORE_ROOT, 'src');
-  const forbidden = [
-    /\bwindow\b/, /\bdocument\b/, /\bHTMLElement\b/, /\blocalStorage\b/, /\bnavigator\b/,
-    /\bfetch\s*\(/, /\bXMLHttpRequest\b/, /\bWebSocket\b/, /\bsendBeacon\b/, /\bEventSource\b/,
-    /https?:\/\//i,
+  const res = auditCleanRoom(srcDir);
+  assert.equal(res.ok, true);
+  assert.ok(res.count >= 6);
+});
+
+test('Clean-room static audit rejects synthetic forbidden patterns', () => {
+  const cases = [
+    ['win.mjs', 'export const x = window.location;\n', /DOM global window/],
+    ['net.mjs', 'export async function go() { return fetch("/x"); }\n', /Network API fetch/],
+    ['ev.mjs', 'export const x = eval("1");\n', /Unsafe runtime eval/],
+    ['fn.mjs', 'export const f = new Function("return 1");\n', /Unsafe runtime new Function/],
+    ['wa.mjs', 'export const w = WebAssembly;\n', /Unsafe runtime WebAssembly/],
+    ['sc.mjs', 'export const s = "</script>";\n', /Bare closing script tag/],
+    ['ed.mjs', 'export default function bad() { return 1; }\n', /Unsupported ESM export default/],
   ];
-  const files = fs.readdirSync(srcDir).filter((f) => f.endsWith('.mjs')).sort();
-  assert.ok(files.length >= 6);
-  for (const fn of files) {
-    const raw = fs.readFileSync(path.join(srcDir, fn), 'utf8');
-    for (const re of forbidden) {
-      assert.equal(re.test(raw), false, `Forbidden pattern ${re} found in src/${fn}`);
+  for (const [fn, content, expectedRe] of cases) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sr-core-audit-'));
+    try {
+      fs.writeFileSync(path.join(tmp, fn), content, 'utf8');
+      assert.throws(() => auditCleanRoom(tmp), expectedRe);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   }
 });

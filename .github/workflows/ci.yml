@@ -1,0 +1,71 @@
+name: Core CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  dco:
+    name: DCO Signed-off-by Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Verify DCO sign-off on PR commits
+        if: github.event_name == 'pull_request'
+        run: node scripts/check-dco.mjs --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}"
+
+      - name: Verify DCO sign-off on pushed commits
+        if: github.event_name == 'push'
+        run: node scripts/check-dco.mjs --base "${{ github.event.before }}" --head "${{ github.sha }}"
+
+  core-test-and-audit:
+    name: Clean-Room Audit & Core Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run clean-room static audit
+        run: npm run audit:clean-room
+
+      - name: Run core tests (isolated)
+        run: npm test
+
+  external-forensics:
+    name: External Forensics (PyMuPDF + Pillow)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install forensic verification deps
+        run: pip install --no-cache-dir pymupdf pillow
+
+      - name: Run external forensics
+        run: npm run forensics

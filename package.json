@@ -14,7 +14,9 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "forensics": "python forensics/verify_external.py"
+    "forensics": "python forensics/verify_external.py",
+    "audit:clean-room": "node scripts/audit-clean-room.mjs",
+    "check:dco": "node scripts/check-dco.mjs"
   },
   "license": "AGPL-3.0-or-later",
   "engines": {
