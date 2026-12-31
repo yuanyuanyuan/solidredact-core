@@ -12,6 +12,7 @@ import {
   analyzeImageHighlighterCore,
   buildBoobyTrappedSamplePdf,
   buildCleanBitmapPdf,
+  lexAndValidatePdfBytes,
   runXRay12,
   scanImageMetadataCore,
   tryRecoverHiddenData,
@@ -197,4 +198,113 @@ test('Clean bitmap PDF writer: RGB-Flate & JPEG outputs pass X-Ray CLEAN, 1 %%EO
 
   // Pure black image must not false-positive in Gamma 0.35 X-Ray
   assert.equal(analyzeImageHighlighterCore(new Uint8Array(64 * 64 * 4), 64, 64).hasHighlighterLeak, false);
+});
+
+test('Layer 1 hardening: Linearized 1024B cap, ObjStm paging & compressed prior-rev recovery, /Type /Sig + shadow risk, W n clip path, throwing customInflateFn', async () => {
+  const enc = (s) => Buffer.from(s, 'latin1');
+
+  // 1) Tail-spoofed /Linearized past byte 1024 + 2 %%EOF must FAIL X07
+  const pad = ' '.repeat(1200);
+  const spoofPdf = new Uint8Array(enc(
+    `%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n` +
+    `2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n` +
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n` +
+    `%${pad}\n` +
+    `4 0 obj\n<< /Linearized 1 >>\nendobj\n` +
+    `xref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000001380 00000 n \n` +
+    `trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n1420\n%%EOF\n%%EOF\n`
+  ));
+  const spoofLex = await lexAndValidatePdfBytes(spoofPdf, { inflateFn: nodeInflate });
+  assert.equal(spoofLex.isLinearized, false);
+  const spoofXr = await runXRay12(spoofPdf, { inflateFn: nodeInflate });
+  assert.equal(spoofXr.checks.find((c) => c.id === 'X07_incremental_revisions').status, 'fail');
+
+  // 2) PDF 1.5+ compressed /ObjStm paging + compressed prior-revision recovery
+  const o1 = '<< /Type /Catalog /Pages 2 0 R >>';
+  const o2 = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
+  const o3 = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>';
+  const objHdr = `1 0 2 ${o1.length + 1} 3 ${o1.length + o2.length + 2}\n`;
+  const objStmZ = zlib.deflateSync(enc(objHdr + o1 + '\n' + o2 + '\n' + o3));
+  const rev1Z = zlib.deflateSync(enc('BT /F1 12 Tf 50 700 Td (CANARY-XREF-REV1) Tj ET\n'));
+  const rev2Z = zlib.deflateSync(enc('BT /F1 12 Tf 50 700 Td (Public Rev 2) Tj ET\n'));
+  const p1Parts = [
+    enc('%PDF-1.5\n'),
+    enc('4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n'),
+    enc(`5 0 obj\n<< /Type /ObjStm /N 3 /First ${objHdr.length} /Filter /FlateDecode /Length ${objStmZ.length} >>\nstream\n`), objStmZ, enc('\nendstream\nendobj\n'),
+    enc(`6 0 obj\n<< /Filter /FlateDecode /Length ${rev1Z.length} >>\nstream\n`), rev1Z, enc('\nendstream\nendobj\n'),
+  ];
+  const xref1Pos = Buffer.concat(p1Parts).length;
+  const rev1Full = Buffer.concat([
+    ...p1Parts,
+    enc(`xref\n0 7\n0000000000 65535 f \ntrailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${xref1Pos}\n%%EOF\n`),
+  ]);
+  const p2Parts = [
+    rev1Full,
+    enc(`6 0 obj\n<< /Filter /FlateDecode /Length ${rev2Z.length} >>\nstream\n`), rev2Z, enc('\nendstream\nendobj\n'),
+  ];
+  const xref2Pos = Buffer.concat(p2Parts).length;
+  const adv1Buf = Buffer.concat([
+    ...p2Parts,
+    enc(`xref\n6 1\n0000000000 00000 n \ntrailer\n<< /Size 7 /Root 1 0 R /Prev ${xref1Pos} >>\nstartxref\n${xref2Pos}\n%%EOF\n`),
+  ]);
+  const adv1Lex = await lexAndValidatePdfBytes(new Uint8Array(adv1Buf), { inflateFn: nodeInflate });
+  assert.equal(adv1Lex.pageCountEstimate, 1, 'Must count /Type /Pages inside compressed /ObjStm');
+  const adv1Rec = await tryRecoverHiddenData(new Uint8Array(adv1Buf), { inflateFn: nodeInflate }, { reveal: true });
+  assert.equal(adv1Rec.verdict, 'LEAKS_FOUND');
+  assert.ok(adv1Rec.items.some((it) => it.source === 'prior_revision' && it.value.includes('CANARY-XREF-REV1')), `Expected CANARY-XREF-REV1 recovery, got ${JSON.stringify(adv1Rec.items)}`);
+
+  // 3) Signed clean PDF -> hasDigitalSignature=true, signatureShadowRisk=false
+  const makeSigned = (withShadow) => {
+    const base =
+      `%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /SigFlags 3 >> >>\nendobj\n` +
+      `2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n` +
+      `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [6 0 R] >>\nendobj\n` +
+      `4 0 obj\n<< /Length 25 >>\nstream\nBT (Signed Amount) Tj ET\nendstream\nendobj\n` +
+      `5 0 obj\n<< /Type /Sig /ByteRange [0 10 20 30] /Contents <deadbeef> >>\nendobj\n` +
+      `6 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Sig /V 5 0 R >>\nendobj\n` +
+      `xref\n0 7\n0000000000 65535 f \n0000000009 00000 n \n0000000099 00000 n \n0000000156 00000 n \n0000000248 00000 n \n0000000323 00000 n \n0000000399 00000 n \n` +
+      `trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n465\n%%EOF\n`;
+    if (!withShadow) return new Uint8Array(enc(base));
+    return new Uint8Array(enc(base + `4 0 obj\n<< /Length 25 >>\nstream\nBT (Shadow Amount) Tj ET\nendstream\nendobj\ntrailer\n<< /Size 7 /Root 1 0 R /Prev 465 >>\nstartxref\n600\n%%EOF\n`));
+  };
+  const sigClean = await runXRay12(makeSigned(false), { inflateFn: nodeInflate });
+  assert.equal(sigClean.hasDigitalSignature, true);
+  assert.equal(sigClean.signatureShadowRisk, false);
+  assert.ok(sigClean.advisories.includes('digital_signature_present'));
+  assert.ok(!sigClean.advisories.includes('signature_shadow_update_risk'));
+
+  // 4) Signed PDF + incremental update -> signatureShadowRisk=true
+  const sigShadow = await runXRay12(makeSigned(true), { inflateFn: nodeInflate });
+  assert.equal(sigShadow.hasDigitalSignature, true);
+  assert.equal(sigShadow.signatureShadowRisk, true);
+  assert.ok(sigShadow.advisories.includes('signature_shadow_update_risk'));
+  assert.ok(sigShadow.checks.find((c) => c.id === 'X07_incremental_revisions').detail.includes('Shadow Attack'));
+
+  // 5) Clipped image path (W n in content stream) vs clean bitmap output
+  const clipStream = 'q\n10 10 100 50 re W n\n100 0 0 100 10 10 cm\n/Im0 Do\nQ\n';
+  const clipPdf = new Uint8Array(enc(
+    `%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n` +
+    `2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n` +
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n` +
+    `4 0 obj\n<< /Length ${clipStream.length} >>\nstream\n${clipStream}endstream\nendobj\n` +
+    `xref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000192 00000 n \n` +
+    `trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n300\n%%EOF\n`
+  ));
+  const clipXr = await runXRay12(clipPdf, { inflateFn: nodeInflate });
+  assert.equal(clipXr.hasClipPath, true);
+  assert.ok(clipXr.advisories.includes('clipped_image_path_present'));
+
+  const fakeJpegPayload = new Uint8Array([0xff, 0xd8, 0x20, 0x57, 0x20, 0x6e, 0x20, 0xff, 0xd9]); // literal " W n " inside JPEG image bytes
+  const cleanJpgPdf = await buildCleanBitmapPdf([
+    { widthPt: 612, heightPt: 792, pixelWidth: 2, pixelHeight: 2, format: 'jpeg', data: fakeJpegPayload },
+  ]);
+  const cleanJpgLex = await lexAndValidatePdfBytes(cleanJpgPdf, { inflateFn: nodeInflate });
+  assert.equal(cleanJpgLex.flags.hasClipPath, false, 'Must NOT false-positive W n inside binary JPEG image streams');
+
+  // 6) Throwing customInflateFn on M3_corrupt_flate_stream.pdf must fail closed without throwing
+  const fixtures = buildAllPdfFixtures();
+  const m3Lex = await lexAndValidatePdfBytes(fixtures['M3_corrupt_flate_stream.pdf'], {
+    inflateFn: () => { throw new Error('Z_DATA_ERROR simulated'); },
+  });
+  assert.equal(m3Lex.failClosed, true);
 });

@@ -186,7 +186,11 @@ export function decodeAsciiHex(bytes) {
 
 export async function inflateFlateSlice(slice, customInflateFn) {
   if (typeof customInflateFn === 'function') {
-    return await customInflateFn(slice);
+    try {
+      return await customInflateFn(slice);
+    } catch {
+      return null;
+    }
   }
   if (typeof DecompressionStream !== 'function' || !isLikelyZlibSlice(slice)) {
     return null;
@@ -366,20 +370,33 @@ function extractContentStreamSignals(contentText) {
   return { hiddenOcrOps, microTextHits, invisibleAlphaHits, whiteOnWhiteHits, inlineImageCount, hiddenOcrSnippets };
 }
 
-function extractPriorRevisionSnippets(latin1, isLinearized, eofCount) {
+function extractPriorRevisionSnippets(latin1, isLinearized, eofCount, priorRevisionContentTexts = []) {
   if (eofCount <= 1 || (isLinearized && eofCount === 2 && !/\/Prev\b/.test(latin1))) return [];
   const firstEof = latin1.indexOf('%%EOF');
   if (firstEof < 0) return [];
   const after = latin1.slice(firstEof + 5).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ' ');
   const snippets = [];
+  const pushUnique = (val) => {
+    const clean = String(val || '').trim();
+    if (clean && !snippets.includes(clean) && snippets.length < 10) snippets.push(clean);
+  };
   for (const m of after.matchAll(/%\s*([^\r\n]{4,120})/g)) {
     const line = m[1].trim();
-    if (line && !line.startsWith('%EOF')) snippets.push(line);
+    if (line && !line.startsWith('%EOF')) pushUnique(line);
   }
   const before = latin1.slice(0, firstEof);
   for (const m of before.matchAll(/\(([^()\\]{4,120})\)\s*Tj/g)) {
-    const val = m[1].trim();
-    if (val && !snippets.includes(val) && snippets.length < 10) snippets.push(val);
+    pushUnique(m[1]);
+  }
+  for (let i = 0; i < priorRevisionContentTexts.length; i++) {
+    const ct = priorRevisionContentTexts[i];
+    for (const m of ct.matchAll(/\(([^()\\]{4,120})\)\s*Tj/g)) {
+      pushUnique(m[1]);
+    }
+    for (const arr of ct.matchAll(/\[([^\]]{4,240})\]\s*TJ/g)) {
+      const joined = [...arr[1].matchAll(/\(([^()\\]*)\)/g)].map((p) => p[1]).join('').trim();
+      if (joined.length >= 4) pushUnique(joined.slice(0, 120));
+    }
   }
   return snippets.slice(0, 10);
 }
@@ -435,6 +452,9 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
 
   const inflatedTexts = [];
   const objStmTexts = [];
+  const contentStreamTexts = [];
+  const priorRevisionContentTexts = [];
+  const firstEofIdx = latin1.indexOf('%%EOF');
   const unsupportedFilters = [];
   const corruptStreams = [];
   const formXObjectStreams = [];
@@ -513,6 +533,8 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
         if (extractedTags.length) xmpText = (xmpText ? xmpText + '; ' : '') + extractedTags.join(', ');
       }
       if (!iv.isObjStm && !iv.isXRefStm && !iv.isMetadata && !iv.isEmbeddedFile) {
+        contentStreamTexts.push(cleaned);
+        if (firstEofIdx >= 0 && iv.sIdx < firstEofIdx) priorRevisionContentTexts.push(cleaned);
         const sig = extractContentStreamSignals(cleaned);
         hiddenOcrOpsRaw += sig.hiddenOcrOps;
         microTextRaw += sig.microTextHits;
@@ -529,8 +551,10 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
   const objStmCombined = objStmTexts.join('\n');
   const structuralCorpus = outsideText + '\n' + objStmCombined;
 
-  const isLinearized = /\/Linearized\b/.test(outsideText);
+  const isLinearized = /\/Linearized\b/.test(latin1.slice(0, 1024));
   const hasPrev = /\/Prev\b/.test(outsideText);
+  const hasDigitalSignature = /\/Type\s*\/Sig\b/.test(structuralCorpus) || /\/ByteRange\s*\[/.test(structuralCorpus);
+  const hasClipPath = contentStreamTexts.some((s) => /(?:^|[\s\r\n])W\*?\s+n(?:[\s\r\n]|$)/.test(s));
   const hasInfo = /\/Info\b/.test(outsideText);
   const hasXmp = /\/Type\s*\/Metadata\b/.test(outsideText) || /<x:xmpmeta\b/i.test(inflatedCombined) || /<x:xmpmeta\b/i.test(outsideText);
   const hasOutlines = /\/Outlines\b/.test(structuralCorpus);
@@ -555,10 +579,10 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
   const embeddedNames = extractNamedValues(structuralCorpus, /\/Filespec[\s\S]{0,160}?\/F\s*\(((?:\\.|[^\\()])*)\)/g);
   const uriLinks = extractNamedValues(structuralCorpus, /\/URI\s*\(((?:\\.|[^\\()])*)\)/g);
   const actualTexts = extractNamedValues(structuralCorpus + '\n' + inflatedCombined, /\/ActualText\s*\(((?:\\.|[^\\()])*)\)/g);
-  const priorRevSnippets = extractPriorRevisionSnippets(latin1, isLinearized, eofCount);
+  const priorRevSnippets = extractPriorRevisionSnippets(latin1, isLinearized, eofCount, priorRevisionContentTexts);
 
-  const pageCountMatches = outsideText.match(/\/Type\s*\/Page\b(?![sS])/g);
-  const countPropMatch = outsideText.match(/\/Type\s*\/Pages\b[\s\S]{0,200}?\/Count\s+(\d+)/);
+  const pageCountMatches = structuralCorpus.match(/\/Type\s*\/Page\b(?![sS])/g);
+  const countPropMatch = structuralCorpus.match(/\/Type\s*\/Pages\b[\s\S]{0,200}?\/Count\s+(\d+)/);
   const pageCountEstimate = countPropMatch ? Number(countPropMatch[1]) : (pageCountMatches ? pageCountMatches.length : 0);
 
   const rawOverlayInFormXObj = formXObjectStreams.some((fs) => {
@@ -582,6 +606,7 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
     pageCountEstimate,
     isLinearized,
     hasPrev,
+    hasDigitalSignature,
     hasEncrypt,
     hasObjStm,
     danglingRefs,
@@ -594,6 +619,8 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
       hasAcroForm,
       hasWidgets,
       widgetCount: widgetMatches ? widgetMatches.length : 0,
+      hasDigitalSignature,
+      hasClipPath,
       hasEmbeddedFiles,
       hasJavaScript,
       hasUriLinks,

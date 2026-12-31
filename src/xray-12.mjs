@@ -456,6 +456,14 @@ export async function runXRay12(inputBytes, deps = {}, opts = {}) {
 
   const parserDown = !pdfjsOk;
   const f = lex.flags || {};
+  const hasDigitalSignature = Boolean(lex.hasDigitalSignature || f.hasDigitalSignature);
+  const hasIncrementalRevisions = (!lex.isLinearized && lex.eofCount > 1) || lex.hasPrev || lex.eofCount > 2;
+  const signatureShadowRisk = Boolean(hasDigitalSignature && hasIncrementalRevisions);
+  const hasClipPath = Boolean(f.hasClipPath);
+  const advisories = [];
+  if (hasDigitalSignature) advisories.push('digital_signature_present');
+  if (signatureShadowRisk) advisories.push('signature_shadow_update_risk');
+  if (hasClipPath) advisories.push('clipped_image_path_present');
 
   const checks = [
     makeCheck('X01_selectable_text', 'Selectable Text Layer', 'info',
@@ -489,14 +497,14 @@ export async function runXRay12(inputBytes, deps = {}, opts = {}) {
       `Info entries=${mergedInfoEntries.length}, XMP=${Boolean(plHasXmp || f.hasXmp)}`,
       mergedInfoEntries.map((e) => `${e.key}: ${maskSecret(e.value, reveal)}`), false),
     makeCheck('X07_incremental_revisions', 'Incremental Revision History (%%EOF / Prev)', 'critical',
-      (!lex.isLinearized && lex.eofCount > 1) || lex.hasPrev || lex.eofCount > 2,
+      hasIncrementalRevisions,
       lex.eofCount,
-      `%%EOF=${lex.eofCount}, Linearized=${lex.isLinearized}, /Prev=${lex.hasPrev}`,
+      `%%EOF=${lex.eofCount}, Linearized=${lex.isLinearized}, /Prev=${lex.hasPrev}${signatureShadowRisk ? ' — SIGNED PDF with post-signature incremental update (Shadow Attack risk)' : ''}`,
       (lex.extracted?.priorRevSnippets || []).map((s) => maskSecret(s, reveal)), false),
     makeCheck('X08_acroform_widgets', 'AcroForm Fields & Widget Annotations', 'critical',
       plHasAcroForm || Boolean(f.hasAcroForm) || plWidgetCount > 0 || pageAgg.widgetCount > 0 || Boolean(f.hasWidgets),
       Math.max(plWidgetCount, pageAgg.widgetCount, f.widgetCount || 0, (plHasAcroForm || f.hasAcroForm) ? 1 : 0),
-      `AcroForm=${Boolean(plHasAcroForm || f.hasAcroForm)}, widgets=${Math.max(plWidgetCount, pageAgg.widgetCount, f.widgetCount || 0)}`,
+      `AcroForm=${Boolean(plHasAcroForm || f.hasAcroForm)}, widgets=${Math.max(plWidgetCount, pageAgg.widgetCount, f.widgetCount || 0)}${hasDigitalSignature ? ', DigitalSig=true (redaction/rewrite invalidates signature)' : ''}`,
       (lex.extracted?.formValues || []).map((s) => maskSecret(s, reveal)), false),
     makeCheck('X09_outlines_and_links', 'Bookmarks (/Outlines) & URI Links', 'high',
       plHasOutlines || (Array.isArray(pdfjsOutlines) && pdfjsOutlines.length > 0) || Boolean(f.hasOutlines) || pageAgg.linkUris.length > 0 || Boolean(f.hasUriLinks),
@@ -566,6 +574,10 @@ export async function runXRay12(inputBytes, deps = {}, opts = {}) {
     failedIds: riskFailures.map((c) => c.id),
     numPages: numPages || lex.pageCountEstimate || 0,
     byteLength: bytes.length,
+    hasDigitalSignature,
+    signatureShadowRisk,
+    hasClipPath,
+    advisories,
     parsers: {
       lexer: { ok: lex.ok, pages: lex.pageCountEstimate, streamCount: lex.streamCount, eofCount: lex.eofCount, hasEncrypt: lex.hasEncrypt, unsupportedFilters: (lex.unsupportedFilters || []).length },
       pdfjs: { ok: pdfjsOk, pages: numPages, error: pdfjsErr },
