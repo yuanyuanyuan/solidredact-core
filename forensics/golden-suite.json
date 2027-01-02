@@ -1,0 +1,9 @@
+{
+  "schema": "solidredact.forensic-suite/1",
+  "version": "0.2.0",
+  "forensic_suite_sha256": "256e64c2578fbbc799a67b0ea9fbcdbca4486c88b6b01bbb401228f1c5346239",
+  "files": {
+    "forensics/verify_external.py": "3c54f421c9b2aadf359ad2a3858898a9aeb7e88b326a93c4e03337c81de3e208",
+    "tests/fixtures.mjs": "34174b5b9057f891fc901f035b597300f1f3ed074a314622a2a0f4736b4bc434"
+  }
+}

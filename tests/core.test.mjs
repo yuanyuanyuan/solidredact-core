@@ -12,13 +12,15 @@ import {
   analyzeImageHighlighterCore,
   buildBoobyTrappedSamplePdf,
   buildCleanBitmapPdf,
+  buildCleanSearchablePdf,
+  encodeWinAnsiPdfLiteral,
   lexAndValidatePdfBytes,
   runXRay12,
   scanImageMetadataCore,
   tryRecoverHiddenData,
   verifyOpaqueBlackRects,
 } from '../src/index.mjs';
-import { buildAllPdfFixtures } from './fixtures.mjs';
+import { buildAllPdfFixtures, buildRawPdf } from './fixtures.mjs';
 
 const require = createRequire(import.meta.url);
 const CORE_ROOT = path.resolve(import.meta.dirname, '..');
@@ -307,4 +309,726 @@ test('Layer 1 hardening: Linearized 1024B cap, ObjStm paging & compressed prior-
     inflateFn: () => { throw new Error('Z_DATA_ERROR simulated'); },
   });
   assert.equal(m3Lex.failClosed, true);
+});
+
+const WHITE_64X64_JPEG = new Uint8Array(Buffer.from(
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/' +
+  '2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCABAAEADASIAAhEBAxEB/' +
+  '8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/' +
+  '8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/' +
+  '9oADAMBAAIRAxEAPwD6pooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooA//2Q==',
+  'base64',
+));
+
+function fillRgb(w, h, r, g, b) {
+  const buf = new Uint8Array(w * h * 3);
+  for (let i = 0; i < buf.length; i += 3) {
+    buf[i] = r;
+    buf[i + 1] = g;
+    buf[i + 2] = b;
+  }
+  return buf;
+}
+
+function drawRgbRect(buf, w, h, x0, y0, x1, y1, r, g, b) {
+  const cx0 = Math.max(0, x0), cy0 = Math.max(0, y0);
+  const cx1 = Math.min(w, x1), cy1 = Math.min(h, y1);
+  for (let y = cy0; y < cy1; y++) {
+    for (let x = cx0; x < cx1; x++) {
+      const off = (y * w + x) * 3;
+      buf[off] = r;
+      buf[off + 1] = g;
+      buf[off + 2] = b;
+    }
+  }
+}
+
+function assertX04CriticalFail(res, label) {
+  assert.equal(res.verdict, 'LEAKS_FOUND', `${label}: expected LEAKS_FOUND, got ${res.verdict} (fails=${res.failedIds}, fc=${res.failClosedReasons})`);
+  const x04 = res.checks.find((c) => c.id === 'X04_hidden_ocr_3tr');
+  assert.equal(x04.severity, 'critical', `${label}: X04 severity must be critical`);
+  assert.equal(x04.status, 'fail', `${label}: X04 status must be fail`);
+}
+
+function makeRawStreamObj(body, flate = true) {
+  const raw = Buffer.from(body, 'latin1');
+  const payload = flate ? zlib.deflateSync(raw) : raw;
+  const filter = flate ? ' /Filter /FlateDecode' : '';
+  return Buffer.concat([
+    Buffer.from(`<< /Length ${payload.length}${filter} >>\nstream\n`, 'latin1'),
+    payload,
+    Buffer.from('\nendstream', 'latin1'),
+  ]);
+}
+
+function makeRawImgObj(w, h, rgbBytes) {
+  const payload = zlib.deflateSync(Buffer.from(rgbBytes));
+  return Buffer.concat([
+    Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${payload.length} >>\nstream\n`, 'latin1'),
+    payload,
+    Buffer.from('\nendstream', 'latin1'),
+  ]);
+}
+
+test('Clean searchable PDF writer: RGB-Flate & JPEG, WinAnsi escaping, redactBoxes, coord spaces, CompressionStream, qpdf-wasm', async () => {
+  const vendorDir = findVendorDir();
+
+  // WinAnsi escaping & unrepresentable code-point stripping
+  const enc = encodeWinAnsiPdfLiteral('Hello (world) \\ € — “ ” é 😀\n\tOK');
+  assert.equal(enc.escaped, 'Hello \\(world\\) \\\\ \\200 \\227 \\223 \\224 \\351  OK');
+  assert.ok(enc.byteLength > 0);
+  assert.equal(/^[\x20-\x7e]+$/.test(enc.escaped), true, 'Escaped literal must be pure 7-bit ASCII');
+
+  // Empty ocrWords omits /Font completely
+  const emptyOcrPdf = await buildCleanSearchablePdf([
+    { widthPt: 612, heightPt: 792, pixelWidth: 64, pixelHeight: 64, format: 'jpeg', data: WHITE_64X64_JPEG, ocrWords: [] },
+  ], { deflateFn: nodeDeflate });
+  const emptyLatin = Buffer.from(emptyOcrPdf).toString('latin1');
+  assert.equal((emptyLatin.match(/%%EOF/g) || []).length, 1);
+  assert.equal(/\/Font\b|\/Info\b|\/Metadata\b|\/Outlines\b|\/AcroForm\b|\/Producer\b|\/ToUnicode\b/i.test(emptyLatin), false);
+
+  // image_px + redactBoxes + WinAnsi + nodeDeflate
+  const rgb = fillRgb(128, 160, 255, 255, 255);
+  const pxPdf = await buildCleanSearchablePdf([
+    {
+      widthPt: 612,
+      heightPt: 792,
+      pixelWidth: 128,
+      pixelHeight: 160,
+      format: 'rgb_flate',
+      data: rgb,
+      ocrCoordSpace: 'image_px',
+      redactBoxes: [{ x: 10, y: 60, width: 60, height: 20 }],
+      ocrWords: [
+        { text: 'Invoice (A) \\ € — “OK” é', x: 12, y: 12, width: 80, height: 14 },
+        { text: 'CANARY-DROPPED-BOX', x: 20, y: 64, width: 40, height: 12 },
+      ],
+    },
+  ], { deflateFn: nodeDeflate });
+  const pxLatin = Buffer.from(pxPdf).toString('latin1');
+  assert.equal((pxLatin.match(/%%EOF/g) || []).length, 1);
+  assert.equal(/\/Info\b|\/Metadata\b|\/Outlines\b|\/AcroForm\b|\/Producer\b|\/ToUnicode\b/i.test(pxLatin), false);
+  const pxLex = await lexAndValidatePdfBytes(pxPdf, { inflateFn: nodeInflate });
+  assert.equal(pxLex.ok, true);
+  assert.equal(pxLex.extracted.hiddenOcrSnippets.some((s) => s.includes('CANARY-DROPPED-BOX')), false);
+  assert.equal(pxLex.extracted.hiddenOcrSnippets.some((s) => s.includes('Invoice (A) \\')), true);
+
+  // pdf_pt coordinate space + native CompressionStream (no deflateFn)
+  const ptPdf = await buildCleanSearchablePdf([
+    {
+      widthPt: 612,
+      heightPt: 792,
+      pixelWidth: 128,
+      pixelHeight: 160,
+      format: 'rgb_flate',
+      data: rgb,
+      ocrCoordSpace: 'pdf_pt',
+      redactBoxes: [{ x: 50, y: 400, width: 200, height: 30 }],
+      ocrWords: [
+        { text: 'VisibleAnchor', x: 50, y: 700, width: 120, height: 16 },
+        { text: 'CANARY-PT-DROP', x: 60, y: 405, width: 100, height: 16 },
+      ],
+    },
+  ]);
+  const ptLex = await lexAndValidatePdfBytes(ptPdf, { inflateFn: nodeInflate });
+  assert.equal(ptLex.ok, true);
+  assert.equal(ptLex.extracted.hiddenOcrSnippets.some((s) => s.includes('CANARY-PT-DROP')), false);
+  assert.equal(ptLex.extracted.hiddenOcrSnippets.some((s) => s.includes('VisibleAnchor')), true);
+
+  // Validation rejects invalid dimensions, format, coordSpace, and short jpeg
+  await assert.rejects(() => buildCleanSearchablePdf([]), /at least one page/);
+  await assert.rejects(() => buildCleanSearchablePdf([
+    { widthPt: 0, heightPt: 792, pixelWidth: 64, pixelHeight: 64, format: 'jpeg', data: WHITE_64X64_JPEG },
+  ]), /widthPt and heightPt/);
+  await assert.rejects(() => buildCleanSearchablePdf([
+    { widthPt: 612, heightPt: 792, pixelWidth: 64, pixelHeight: 64, format: 'bmp', data: new Uint8Array(64) },
+  ]), /Unsupported bitmap format/);
+  await assert.rejects(() => buildCleanSearchablePdf([
+    { widthPt: 612, heightPt: 792, pixelWidth: 64, pixelHeight: 64, format: 'jpeg', data: WHITE_64X64_JPEG, ocrCoordSpace: 'em' },
+  ]), /ocrCoordSpace/);
+  await assert.rejects(() => buildCleanSearchablePdf([
+    { widthPt: 612, heightPt: 792, pixelWidth: 64, pixelHeight: 64, format: 'jpeg', data: new Uint8Array([0xff, 0xd8]) },
+  ]), /too short/);
+
+  // qpdf-wasm --check on searchable PDF
+  if (vendorDir && fs.existsSync(path.join(vendorDir, 'qpdf-wasm', 'qpdf.js'))) {
+    const qpdfFactory = require(path.join(vendorDir, 'qpdf-wasm', 'qpdf.js'));
+    const wasmBinary = fs.readFileSync(path.join(vendorDir, 'qpdf-wasm', 'qpdf.wasm'));
+    const origLog = console.log;
+    console.log = () => {};
+    let exitCode = 0;
+    try {
+      const mod = await qpdfFactory({ wasmBinary, noInitialRun: true, print: () => {}, printErr: () => {} });
+      mod.FS.writeFile('/searchable.pdf', pxPdf);
+      exitCode = mod.callMain(['--check', '/searchable.pdf']);
+    } catch (e) {
+      if (typeof e?.status === 'number') exitCode = e.status;
+      else throw e;
+    } finally {
+      console.log = origLog;
+    }
+    assert.equal(exitCode, 0, 'qpdf-wasm --check must exit 0 on buildCleanSearchablePdf output');
+  }
+});
+
+test('X04 clean post-burn searchable OCR: white page, thin I stroke, dark banner w/ white text, 20-page JPEG', async () => {
+  const vendorDir = findVendorDir();
+  const pdfjsLib = loadPdfjs(vendorDir);
+  const deps = { pdfjsLib, inflateFn: nodeInflate };
+
+  // 1) White 128x160 rgb_flate with normal thin vertical black stroke ("I") + words
+  const whiteRgb = fillRgb(128, 160, 255, 255, 255);
+  drawRgbRect(whiteRgb, 128, 160, 20, 50, 21, 62, 0, 0, 0); // 1px vertical stroke for "I"
+  const cleanRgbPdf = await buildCleanSearchablePdf([
+    {
+      widthPt: 612,
+      heightPt: 792,
+      pixelWidth: 128,
+      pixelHeight: 160,
+      format: 'rgb_flate',
+      data: whiteRgb,
+      ocrWords: [
+        { text: 'I', x: 20, y: 50, width: 2, height: 12 },
+        { text: 'Agreement', x: 30, y: 50, width: 55, height: 12 },
+      ],
+    },
+  ], { deflateFn: nodeDeflate });
+  const rWhite = await runXRay12(cleanRgbPdf, deps);
+  assert.equal(rWhite.verdict, 'CLEAN', JSON.stringify(rWhite));
+  assert.equal(rWhite.hasCleanSearchableOcr, true);
+  assert.equal(rWhite.recoverableCount, 0);
+  assert.ok(rWhite.advisories.includes('clean_searchable_ocr_layer_present'));
+  assert.ok(rWhite.checked.includes('X04_raster_blackbox_overlap'));
+  const x04White = rWhite.checks.find((c) => c.id === 'X04_hidden_ocr_3tr');
+  assert.equal(x04White.severity, 'info');
+  assert.equal(x04White.status, 'pass');
+
+  // 2) Dark banner bitmap with bright white text pixels -> 0 false positives
+  const bannerRgb = fillRgb(128, 160, 255, 255, 255);
+  drawRgbRect(bannerRgb, 128, 160, 10, 10, 118, 35, 12, 18, 24);
+  for (let x = 22; x < 98; x += 6) {
+    drawRgbRect(bannerRgb, 128, 160, x, 16, x + 2, 28, 245, 245, 245);
+  }
+  const bannerPdf = await buildCleanSearchablePdf([
+    {
+      widthPt: 612,
+      heightPt: 792,
+      pixelWidth: 128,
+      pixelHeight: 160,
+      format: 'rgb_flate',
+      data: bannerRgb,
+      ocrWords: [{ text: 'STATEMENT', x: 20, y: 15, width: 80, height: 14 }],
+    },
+  ], { deflateFn: nodeDeflate });
+  const rBanner = await runXRay12(bannerPdf, deps);
+  assert.equal(rBanner.verdict, 'CLEAN', JSON.stringify(rBanner));
+  assert.equal(rBanner.hasCleanSearchableOcr, true);
+  assert.equal(rBanner.recoverableCount, 0);
+
+  // 3) 20-page JPEG clean searchable PDF: notChecked discloses missing pixel check; passing pageBitmaps checks it
+  const jpegPages = Array.from({ length: 20 }, (_, i) => ({
+    widthPt: 612,
+    heightPt: 792,
+    pixelWidth: 64,
+    pixelHeight: 64,
+    format: 'jpeg',
+    data: WHITE_64X64_JPEG,
+    ocrWords: [{ text: `Page${i + 1}`, x: 8, y: 8, width: 20, height: 8 }],
+  }));
+  const jpeg20Pdf = await buildCleanSearchablePdf(jpegPages, { deflateFn: nodeDeflate });
+  const rJpegNoPx = await runXRay12(jpeg20Pdf, deps);
+  assert.equal(rJpegNoPx.verdict, 'CLEAN', JSON.stringify(rJpegNoPx));
+  assert.equal(rJpegNoPx.hasCleanSearchableOcr, true);
+  assert.equal(rJpegNoPx.recoverableCount, 0);
+  assert.ok(rJpegNoPx.notChecked.includes('searchable_ocr_vs_raster_blackbox_pixels'));
+
+  const white64 = fillRgb(64, 64, 255, 255, 255);
+  const rJpegWithPx = await runXRay12(jpeg20Pdf, deps, {
+    pageBitmaps: Array.from({ length: 20 }, () => ({ width: 64, height: 64, rgb: white64 })),
+  });
+  assert.equal(rJpegWithPx.verdict, 'CLEAN', JSON.stringify(rJpegWithPx));
+  assert.ok(rJpegWithPx.checked.includes('X04_raster_blackbox_overlap'));
+  assert.ok(!rJpegWithPx.notChecked.includes('searchable_ocr_vs_raster_blackbox_pixels'));
+});
+
+test('X04 adversarial bypass resistance: all fake or compromised 3 Tr PDFs MUST FAIL critical', async () => {
+  const vendorDir = findVendorDir();
+  const pdfjsLib = loadPdfjs(vendorDir);
+  const deps = { pdfjsLib, inflateFn: nodeInflate };
+  const fixtures = buildAllPdfFixtures();
+
+  // 1) C3_hidden_ocr_3tr.pdf
+  assertX04CriticalFail(await runXRay12(fixtures['C3_hidden_ocr_3tr.pdf'], deps), 'C3_hidden_ocr_3tr');
+
+  // 2) 3 Tr + 1x1 dummy pixel image stretched to 612x792
+  const tinyImgPdf = await buildCleanSearchablePdf([{
+    widthPt: 612,
+    heightPt: 792,
+    pixelWidth: 1,
+    pixelHeight: 1,
+    format: 'rgb_flate',
+    data: new Uint8Array([255, 255, 255]),
+    ocrCoordSpace: 'pdf_pt',
+    ocrWords: [{ text: 'CANARY-1X1-DUMMY', x: 50, y: 600, width: 120, height: 12 }],
+  }], { deflateFn: nodeDeflate });
+  assertX04CriticalFail(await runXRay12(tinyImgPdf, deps), '1x1_stretched_image');
+
+  // 3) 3 Tr + 100x100 image painted at <85% coverage (200x200 on 612x792)
+  const smallCovPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(100, 100, fillRgb(100, 100, 255, 255, 255)),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 200 0 0 200 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-SMALL-IMG) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(smallCovPdf, deps), 'small_image_coverage');
+
+  const fullWhite = fillRgb(64, 64, 255, 255, 255);
+
+  // 4) 3 Tr + full-page image + dark vector rect BEFORE 3 Tr
+  const rectBeforePdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\n0 0 0 rg 40 590 220 24 re f\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-RECT-BEFORE) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(rectBeforePdf, deps), 'dark_vector_rect_before_3tr');
+
+  // 5) 3 Tr + full-page image + dark vector rect AFTER 3 Tr
+  const rectAfterPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-RECT-AFTER) Tj ET\n0 0 0 rg 40 590 220 24 re f\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(rectAfterPdf, deps), 'dark_vector_rect_after_3tr');
+
+  // 6) 3 Tr + full-page image + visible 0 Tr text on same page
+  const visTextPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 0 Tr /F1 12 Tf 1 0 0 1 50 700 Tm (Visible) Tj 3 Tr 1 0 0 1 50 600 Tm (CANARY-MIXED-TR) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(visTextPdf, deps), 'mixed_0tr_and_3tr');
+
+  // 7) 3 Tr + full-page image + /Info metadata, 2 %%EOF, /Prev, and W n clip path
+  const withInfoPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-INFO) Tj ET\n'),
+    '<< /Author (Someone) >>',
+  ], { infoObj: 7 });
+  assertX04CriticalFail(await runXRay12(withInfoPdf, deps), 'full_img_with_info');
+
+  const withExtraEofPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-EOF) Tj ET\n'),
+  ], { extraAfterEof: '%%EOF\n' });
+  assertX04CriticalFail(await runXRay12(withExtraEofPdf, deps), 'full_img_with_2_eof');
+
+  const withPrevPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-PREV) Tj ET\n'),
+  ], { trailerExtra: ' /Prev 0' });
+  assertX04CriticalFail(await runXRay12(withPrevPdf, deps), 'full_img_with_prev');
+
+  const withClipPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 0 0 612 792 re W n 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-CLIP) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(withClipPdf, deps), 'full_img_with_clip_path');
+
+  // 8) 3 Tr over burned #000000 rectangle inside rgb_flate -> caught automatically without opts.pageBitmaps
+  const burnedRgb = fillRgb(160, 200, 255, 255, 255);
+  drawRgbRect(burnedRgb, 160, 200, 20, 80, 140, 110, 0, 0, 0);
+  const burnedPdf = await buildCleanSearchablePdf([{
+    widthPt: 612,
+    heightPt: 792,
+    pixelWidth: 160,
+    pixelHeight: 200,
+    format: 'rgb_flate',
+    data: burnedRgb,
+    ocrWords: [{ text: 'CANARY-PIXEL-BOX', x: 30, y: 88, width: 90, height: 14 }],
+  }], { deflateFn: nodeDeflate });
+  const rBurned = await runXRay12(burnedPdf, deps);
+  assertX04CriticalFail(rBurned, 'rgb_flate_3tr_over_blackbox');
+  assert.ok(rBurned.recoverable.some((it) => it.source === 'hidden_ocr_over_black_box'), 'Must surface hidden_ocr_over_black_box in recoverable');
+
+  // 9) 3 Tr over burned #000000 rectangle in JPEG with caller-supplied opts.pageBitmaps
+  const burnedJpegPdf = await buildCleanSearchablePdf([{
+    widthPt: 612,
+    heightPt: 792,
+    pixelWidth: 64,
+    pixelHeight: 64,
+    format: 'jpeg',
+    data: WHITE_64X64_JPEG,
+    ocrWords: [{ text: 'CANARY-JPEG-BOX', x: 10, y: 20, width: 40, height: 10 }],
+  }], { deflateFn: nodeDeflate });
+  const darkOverlayBmp = fillRgb(64, 64, 255, 255, 255);
+  drawRgbRect(darkOverlayBmp, 64, 64, 6, 16, 56, 36, 0, 0, 0);
+  const rBurnedJpeg = await runXRay12(burnedJpegPdf, deps, {
+    pageBitmaps: [{ width: 64, height: 64, rgb: darkOverlayBmp }],
+  });
+  assertX04CriticalFail(rBurnedJpeg, 'jpeg_3tr_over_blackbox_with_pageBitmaps');
+
+  // 10) Multi-page: page 1 clean bitmap+OCR, page 2 has 3 Tr without full-page image
+  const multiPartialPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 5 0 R >> /Font << /F1 6 0 R >> >> /Contents 7 0 R >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents 8 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (Page1OK) Tj ET\n'),
+    makeRawStreamObj('BT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-PAGE2-NOIMG) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(multiPartialPdf, deps), 'multipage_missing_img_page2');
+
+  // 11) 3 Tr using TJ array syntax without full-page image -> caught and recovered
+  const tjArrayPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    makeRawStreamObj('BT /F1 12 Tf 3 Tr 1 0 0 1 50 650 Tm [(CANARY) -20 (-TJ)] TJ ET\n'),
+  ]);
+  const rTj = await tryRecoverHiddenData(tjArrayPdf, deps, { reveal: true });
+  assert.equal(rTj.verdict, 'LEAKS_FOUND', 'TJ array 3 Tr must trigger LEAKS_FOUND');
+  assert.ok(rTj.items.some((it) => it.value.includes('CANARY-TJ')), `Expected CANARY-TJ in recovered items, got ${JSON.stringify(rTj.items)}`);
+
+  // P1a: shifted image (+300pt, ~51% visible) + 3 Tr over shifted black box
+  const p1Img = fillRgb(160, 200, 255, 255, 255);
+  drawRgbRect(p1Img, 160, 200, 20, 30, 60, 70, 0, 0, 0);
+  const p1aPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(160, 200, p1Img),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 300 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 385 600 Tm (SECRET-SHIFT-300) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p1aPdf, deps), 'P1a_shifted_image_300pt');
+
+  // P1b: slightly shifted image (+40pt, 93.5% visible) + 3 Tr over shifted black box (uses imageRect)
+  const p1bPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(160, 200, p1Img),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 40 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 125 600 Tm (SECRET-SHIFT-40) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p1bPdf, deps), 'P1b_shifted_image_40pt_imageRect');
+
+  // P1c: rotated/skewed image CTM
+  const p1cPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(160, 200, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 0 792 -612 0 612 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-ROTATED-CTM) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p1cPdf, deps), 'P1c_rotated_image_ctm');
+
+  // P2: second black overlay image (/Im1 Do painted over white /Im0 Do)
+  const black64 = fillRgb(64, 64, 0, 0, 0);
+  const p2Pdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R /Im1 5 0 R >> /Font << /F1 6 0 R >> >> /Contents 7 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    makeRawImgObj(64, 64, black64),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nq 220 0 0 30 40 585 cm /Im1 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-SECOND-IMG) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p2Pdf, deps), 'P2_second_overlay_image');
+
+  // P3: conflicting /CropBox, /Rotate 90, and /SMask image mask
+  const p3CropPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox [0 0 300 300] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 200 Tm (CANARY-CROPBOX) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p3CropPdf, deps), 'P3_conflicting_cropbox');
+
+  const p3RotatePdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-ROTATE) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p3RotatePdf, deps), 'P3_rotate_90');
+
+  const smaskPayload = zlib.deflateSync(Buffer.from(fullWhite));
+  const smaskImgPayload = zlib.deflateSync(Buffer.from(new Uint8Array(64 * 64).fill(255)));
+  const p3SmaskPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 6 0 R >> >> /Contents 7 0 R >>',
+    Buffer.concat([
+      Buffer.from(`<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 5 0 R /Filter /FlateDecode /Length ${smaskPayload.length} >>\nstream\n`, 'latin1'),
+      smaskPayload,
+      Buffer.from('\nendstream', 'latin1'),
+    ]),
+    Buffer.concat([
+      Buffer.from(`<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length ${smaskImgPayload.length} >>\nstream\n`, 'latin1'),
+      smaskImgPayload,
+      Buffer.from('\nendstream', 'latin1'),
+    ]),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY-SMASK) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p3SmaskPdf, deps), 'P3_image_smask');
+
+  // P4a: space-padded 3 Tr run spanning a black box + wide white margin
+  const p4Img = fillRgb(160, 200, 255, 255, 255);
+  drawRgbRect(p4Img, 160, 200, 10, 40, 60, 70, 0, 0, 0);
+  const p4aPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(160, 200, p4Img),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 18 Tf 1 0 0 1 45 560 Tm (SECRET_SSN_999                                        .) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p4aPdf, deps), 'P4a_space_padded_blackbox');
+
+  // P4b: micro-squished 3 Tr via 0.01 Tz and 1 0 0 0.05 Tm
+  const p4bTzPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 0.01 Tz 1 0 0 1 50 600 Tm (CANARY-MICRO-TZ) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p4bTzPdf, deps), 'P4b_micro_tz');
+
+  const p4bTmPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 0.05 50 600 Tm (CANARY-MICRO-TM) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p4bTmPdf, deps), 'P4b_micro_tm');
+
+  // P5: orphan unreferenced stream containing 3 Tr on an otherwise clean bitmap page
+  const p5OrphanPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CleanWord) Tj ET\n'),
+    makeRawStreamObj('BT 3 Tr /F1 12 Tf 1 0 0 1 50 500 Tm (CANARY-ORPHAN-STREAM) Tj ET\n'),
+  ]);
+  assertX04CriticalFail(await runXRay12(p5OrphanPdf, deps), 'P5_orphan_3tr_stream');
+});
+
+test('Interrogate 13-class hardening: /Decode, non-DeviceRGB, positioning/rotation/zero-scale, narrow/thin/near-black bars, dup obj, #xx names, +90, writer bounds, CR hash, Buffer', async () => {
+  const vendorDir = findVendorDir();
+  const pdfjsLib = loadPdfjs(vendorDir);
+  const deps = { pdfjsLib, inflateFn: nodeInflate };
+  const fullWhite = fillRgb(64, 64, 255, 255, 255);
+  const cleanStream = () => makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 1 0 0 1 50 600 Tm (CANARY) Tj ET\n');
+  const makeImgDict = (extra, w, h, dataBytes) => {
+    const z = zlib.deflateSync(Buffer.from(dataBytes));
+    return Buffer.concat([
+      Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} ${extra} /Filter /FlateDecode /Length ${z.length} >>\nstream\n`, 'latin1'),
+      z,
+      Buffer.from('\nendstream', 'latin1'),
+    ]);
+  };
+  const onePagePdf = (imgObj, contentObj, pageExtra = '', catalogExtra = '') => buildRawPdf([
+    `<< /Type /Catalog /Pages 2 0 R ${catalogExtra} >>`,
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] ${pageExtra} /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>`,
+    imgObj,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    contentObj,
+  ]);
+
+  // #1: /Decode arrays on DeviceRGB FlateDecode
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeImgDict('/ColorSpace /DeviceRGB /BitsPerComponent 8 /Decode [1 0 1 0 1 0]', 64, 64, fullWhite), cleanStream()), deps), 'I1_decode_invert');
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeImgDict('/ColorSpace /DeviceRGB /BitsPerComponent 8 /Decode [0 0 0 0 0 0]', 64, 64, fullWhite), cleanStream()), deps), 'I1_decode_zero');
+
+  // #2: Non-literal DeviceRGB / DeviceGray / raw RGB / Predictor
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeImgDict('/ColorSpace [/DeviceRGB] /BitsPerComponent 8', 64, 64, fullWhite), cleanStream()), deps), 'I2_cs_array');
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeImgDict('/ColorSpace /DeviceGray /BitsPerComponent 8', 64, 64, new Uint8Array(64 * 64)), cleanStream()), deps), 'I2_devicegray');
+  const rawRgbStream = Buffer.concat([
+    Buffer.from(`<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${fullWhite.length} >>\nstream\n`, 'latin1'),
+    Buffer.from(fullWhite),
+    Buffer.from('\nendstream', 'latin1'),
+  ]);
+  assertX04CriticalFail(await runXRay12(onePagePdf(rawRgbStream, cleanStream()), deps), 'I2_raw_rgb');
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeImgDict('/ColorSpace /DeviceRGB /BitsPerComponent 8 /DecodeParms << /Predictor 12 /Colors 3 /Columns 64 >>', 64, 64, fullWhite), cleanStream()), deps), 'I2_predictor');
+
+  // #3: Positioning desync (TJ, Ts, Tc, Tw, consecutive Tj)
+  for (const [label, body] of [
+    ['I3_tj_kern', 'BT 3 Tr /F1 12 Tf 1 0 0 1 10 600 Tm [(A) -12000 (SSN999)] TJ ET\n'],
+    ['I3_ts_rise', 'BT 3 Tr /F1 12 Tf 280 Ts 1 0 0 1 100 200 Tm (CANARY) Tj ET\n'],
+    ['I3_tc_space', 'BT 3 Tr /F1 12 Tf 80 Tc 1 0 0 1 100 600 Tm (ABCEF) Tj ET\n'],
+    ['I3_tw_space', 'BT 3 Tr /F1 12 Tf 320 Tw 1 0 0 1 100 600 Tm (A SECRET) Tj ET\n'],
+    ['I3_two_tj', 'BT 3 Tr /F1 12 Tf 1 0 0 1 100 600 Tm (FIRST) Tj (SECOND) Tj ET\n'],
+  ]) {
+    assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(64, 64, fullWhite), makeRawStreamObj(`q 612 0 0 792 0 0 cm /Im0 Do Q\n${body}`)), deps), label);
+  }
+
+  // #4: Rotated 3 Tr text bbox
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(64, 64, fullWhite), makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 0 1 -1 0 148 280 Tm (ROTATED) Tj ET\n')), deps), 'I4_rotated_3tr');
+
+  // #5 & #12: Narrow 6px bar, thin 12px bar under tall 80 Tf, near-black #1a1a1a bar
+  const narrowBuf = fillRgb(200, 260, 255, 255, 255);
+  drawRgbRect(narrowBuf, 200, 260, 35, 92, 41, 104, 0, 0, 0);
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(200, 260, narrowBuf), makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 18 Tf 1 0 0 1 100 480 Tm (XX) Tj ET\n')), deps), 'I5_narrow_6px_bar');
+
+  const thinBuf = fillRgb(200, 260, 255, 255, 255);
+  drawRgbRect(thinBuf, 200, 260, 20, 95, 160, 107, 0, 0, 0);
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(200, 260, thinBuf), makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 80 Tf 1 0 0 1 100 465 Tm (SECRET) Tj ET\n')), deps), 'I5_thin_12px_bar');
+
+  const nearBlackBuf = fillRgb(200, 260, 255, 255, 255);
+  drawRgbRect(nearBlackBuf, 200, 260, 20, 80, 160, 120, 26, 26, 26);
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(200, 260, nearBlackBuf), makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 14 Tf 1 0 0 1 100 480 Tm (CANARY_1A1A1A) Tj ET\n')), deps), 'I12_near_black_1a1a1a');
+
+  // #6: Duplicate object numbers decoy page + decoy image
+  const dupImgPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    cleanStream(),
+  ]);
+  const dupBytes = Buffer.concat([Buffer.from(dupImgPdf), Buffer.from('4 0 obj\n'), makeRawImgObj(64, 64, fullWhite), Buffer.from('\nendobj\n')]);
+  assertX04CriticalFail(await runXRay12(dupBytes, deps), 'I6_dup_obj_and_buffer_input');
+
+  // #7: Hex-escaped names (#xx) across Page, Image, Catalog
+  const smaskZ = zlib.deflateSync(Buffer.from(new Uint8Array(64 * 64).fill(255)));
+  const hexSmaskPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 6 0 R >> >> /Contents 7 0 R >>',
+    makeImgDict('/ColorSpace /DeviceRGB /BitsPerComponent 8 /S#4dask 5 0 R', 64, 64, fullWhite),
+    Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length ${smaskZ.length} >>\nstream\n`, 'latin1'), smaskZ, Buffer.from('\nendstream', 'latin1')]),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    cleanStream(),
+  ]);
+  assertX04CriticalFail(await runXRay12(hexSmaskPdf, deps), 'I7_hex_smask');
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(64, 64, fullWhite), cleanStream(), '/#52otate 90'), deps), 'I7_hex_rotate');
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(64, 64, fullWhite), cleanStream(), '', '/#41croForm << /Fields [] >>'), deps), 'I7_hex_acroform');
+
+  // #8: Zero-scale collapsed text (0 Tz, 0 Tf, 1 0 0 0 Tm)
+  for (const [label, body] of [
+    ['I8_zero_tz', 'BT 3 Tr /F1 12 Tf 0 Tz 1 0 0 1 50 600 Tm (ZERO) Tj ET\n'],
+    ['I8_zero_tf', 'BT 3 Tr /F1 0 Tf 1 0 0 1 50 600 Tm (ZERO) Tj ET\n'],
+    ['I8_zero_tm', 'BT 3 Tr /F1 12 Tf 1 0 0 0 50 600 Tm (ZERO) Tj ET\n'],
+  ]) {
+    assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(64, 64, fullWhite), makeRawStreamObj(`q 612 0 0 792 0 0 cm /Im0 Do Q\n${body}`)), deps), label);
+  }
+
+  // #9: Leading + sign in /Rotate +90
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(64, 64, fullWhite), cleanStream(), '/Rotate +90'), deps), 'I9_plus_rotate');
+
+  // #10: Vector paint inside BT..ET, indirect /CropBox, /ca .0
+  assertX04CriticalFail(await runXRay12(onePagePdf(makeRawImgObj(64, 64, fullWhite), makeRawStreamObj('q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 0 0 0 rg 40 590 200 30 re f 1 0 0 1 50 600 Tm (BTRECT) Tj ET\n')), deps), 'I10_rect_inside_bt');
+  const indCropPdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox 7 0 R /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    cleanStream(),
+    '[0 0 200 200]',
+  ]);
+  assertX04CriticalFail(await runXRay12(indCropPdf, deps), 'I10_indirect_cropbox');
+  const caDot0Pdf = buildRawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /ExtGState << /GS0 7 0 R >> /XObject << /Im0 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    makeRawImgObj(64, 64, fullWhite),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    cleanStream(),
+    '<< /Type /ExtGState /ca .0 >>',
+  ]);
+  assertX04CriticalFail(await runXRay12(caDot0Pdf, deps), 'I10_ca_dot0');
+
+  // #11: Writer bounds (negative redactBoxes normalized, off-page ocrWords dropped, huge widthPt rejected)
+  const negRgb = fillRgb(160, 200, 255, 255, 255);
+  drawRgbRect(negRgb, 160, 200, 20, 80, 160, 120, 0, 0, 0);
+  const wNegPdf = await buildCleanSearchablePdf([{
+    widthPt: 612,
+    heightPt: 792,
+    pixelWidth: 160,
+    pixelHeight: 200,
+    format: 'rgb_flate',
+    data: negRgb,
+    redactBoxes: [{ x: 160, y: 120, width: -140, height: -40 }],
+    ocrWords: [
+      { text: 'SECRET_NEG_BOX', x: 35, y: 90, width: 90, height: 14 },
+      { text: 'OFFPAGE_DROPPED', x: -500, y: -500, width: 80, height: 14 },
+    ],
+  }], { deflateFn: nodeDeflate });
+  const wNegLex = await lexAndValidatePdfBytes(wNegPdf, { inflateFn: nodeInflate });
+  assert.equal(wNegLex.extracted.hiddenOcrSnippets.length, 0, 'Negative redactBox and off-page word must both be dropped');
+  await assert.rejects(() => buildCleanSearchablePdf([{
+    widthPt: 1e21,
+    heightPt: 792,
+    pixelWidth: 64,
+    pixelHeight: 64,
+    format: 'rgb_flate',
+    data: fullWhite,
+  }], { deflateFn: nodeDeflate }), /safe PDF limit/);
+
+  // #13: Standalone CR normalization in compute-forensic-suite-hash.mjs
+  const { computeForensicSuiteHash } = await import('../scripts/compute-forensic-suite-hash.mjs');
+  const tmpHashDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sr-hash-'));
+  try {
+    fs.mkdirSync(path.join(tmpHashDir, 'forensics'), { recursive: true });
+    fs.mkdirSync(path.join(tmpHashDir, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHashDir, 'package.json'), JSON.stringify({ version: '0.2.0' }));
+    fs.writeFileSync(path.join(tmpHashDir, 'forensics', 'verify_external.py'), 'a\nb\n');
+    fs.writeFileSync(path.join(tmpHashDir, 'tests', 'fixtures.mjs'), 'c\nd\n');
+    const hLf = computeForensicSuiteHash(tmpHashDir).forensic_suite_sha256;
+    fs.writeFileSync(path.join(tmpHashDir, 'forensics', 'verify_external.py'), 'a\r\nb\r\n');
+    fs.writeFileSync(path.join(tmpHashDir, 'tests', 'fixtures.mjs'), 'c\r\nd\r\n');
+    const hCrlf = computeForensicSuiteHash(tmpHashDir).forensic_suite_sha256;
+    fs.writeFileSync(path.join(tmpHashDir, 'forensics', 'verify_external.py'), 'a\rb\r');
+    fs.writeFileSync(path.join(tmpHashDir, 'tests', 'fixtures.mjs'), 'c\rd\r');
+    const hCr = computeForensicSuiteHash(tmpHashDir).forensic_suite_sha256;
+    assert.equal(hCrlf, hLf);
+    assert.equal(hCr, hLf);
+  } finally {
+    fs.rmSync(tmpHashDir, { recursive: true, force: true });
+  }
 });

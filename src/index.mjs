@@ -11,7 +11,11 @@ export {
   lexAndValidatePdfBytes,
 } from './pdf-lexer.mjs';
 
-export { buildCleanBitmapPdf } from './pdf-writer.mjs';
+export {
+  encodeWinAnsiPdfLiteral,
+  buildCleanBitmapPdf,
+  buildCleanSearchablePdf,
+} from './pdf-writer.mjs';
 
 export {
   maskSecret,

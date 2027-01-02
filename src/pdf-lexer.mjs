@@ -18,6 +18,78 @@ export function bytesToLatin1(bytes) {
   return chunks.join('');
 }
 
+function stripPdfComments(text) {
+  let out = '';
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text.charCodeAt(i);
+    if (ch === 40) { // '(' literal string
+      let j = i + 1;
+      let depth = 1;
+      while (j < n && depth > 0) {
+        if (text.charCodeAt(j) === 92) { j += 2; continue; }
+        if (text.charCodeAt(j) === 40) depth++;
+        else if (text.charCodeAt(j) === 41) depth--;
+        j++;
+      }
+      out += text.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === 37) { // '%'
+      if (text.startsWith('%%EOF', i) || text.startsWith('%PDF-', i)) {
+        let j = i;
+        while (j < n && text.charCodeAt(j) !== 10 && text.charCodeAt(j) !== 13) j++;
+        out += text.slice(i, j);
+        i = j;
+        continue;
+      }
+      while (i < n && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) i++;
+      continue;
+    }
+    out += text[i++];
+  }
+  return out;
+}
+
+function decodePdfNameEscapes(text) {
+  let out = '';
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text.charCodeAt(i);
+    if (ch === 40) { // '(' literal string
+      let j = i + 1;
+      let depth = 1;
+      while (j < n && depth > 0) {
+        if (text.charCodeAt(j) === 92) { j += 2; continue; }
+        if (text.charCodeAt(j) === 40) depth++;
+        else if (text.charCodeAt(j) === 41) depth--;
+        j++;
+      }
+      out += text.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === 47) { // '/Name'
+      let j = i + 1;
+      while (j < n && !isPdfWs(text.charCodeAt(j)) && !isPdfDelim(text.charCodeAt(j))) j++;
+      const nameBody = text.slice(i + 1, j).replace(/#([0-9A-Fa-f]{2})/g, (_, hh) => String.fromCharCode(parseInt(hh, 16)));
+      out += '/' + nameBody;
+      i = j;
+      continue;
+    }
+    out += text[i++];
+  }
+  return out;
+}
+
+function canonicalizePdfSyntax(text) {
+  if (!text) return '';
+  return decodePdfNameEscapes(stripPdfComments(text));
+}
+
 export function parseFiltersFromDict(dictText) {
   const filters = [];
   const arrMatch = dictText.match(/\/Filter\s*\[([^\]]*)\]/);
@@ -72,21 +144,59 @@ export function findStreamIntervals(latin1) {
     const prevEndObj = latin1.lastIndexOf('endobj', sIdx);
     const dictStart = prevEndObj >= rawStart ? prevEndObj + 6 : rawStart;
     const dictHeader = latin1.slice(dictStart, sIdx);
-    const filters = parseFiltersFromDict(dictHeader);
+    const canonDict = canonicalizePdfSyntax(dictHeader);
+    const filters = parseFiltersFromDict(canonDict);
+    let objNum = null;
+    const objMatches = canonDict.match(/(\d+)\s+\d+\s+obj\b/g);
+    if (objMatches && objMatches.length > 0) {
+      const lastObjM = objMatches[objMatches.length - 1].match(/^(\d+)/);
+      if (lastObjM) objNum = Number(lastObjM[1]);
+    }
+    const isImageXObject = /\/Subtype\s*\/Image\b/.test(canonDict);
+    let imgWidth = 0;
+    let imgHeight = 0;
+    let imgBpc = 0;
+    let isDeviceRgb = false;
+    let isStrictDeviceRgb = false;
+    let hasImageMask = false;
+    let hasImageTransform = false;
+    let isAllowedCleanImageFilter = false;
+    if (isImageXObject) {
+      const wm = canonDict.match(/\/Width\s+(\d+)/);
+      const hm = canonDict.match(/\/Height\s+(\d+)/);
+      const bm = canonDict.match(/\/BitsPerComponent\s+(\d+)/);
+      imgWidth = wm ? Number(wm[1]) : 0;
+      imgHeight = hm ? Number(hm[1]) : 0;
+      imgBpc = bm ? Number(bm[1]) : 0;
+      isDeviceRgb = /\/ColorSpace\s*\/DeviceRGB\b/.test(canonDict);
+      isStrictDeviceRgb = isDeviceRgb && !/\/ColorSpace\s*\[/.test(canonDict);
+      hasImageMask = /\/(SMask|Mask|ImageMask)\b/.test(canonDict);
+      hasImageTransform = /\/(SMask|Mask|ImageMask|Decode|DecodeParms|Alternate)\b/.test(canonDict);
+      isAllowedCleanImageFilter = filters.length === 1 && (filters[0] === 'FlateDecode' || filters[0] === 'Fl' || filters[0] === 'DCTDecode');
+    }
     intervals.push({
       sIdx,
       dataStart,
       dataEnd: Math.max(dataStart, dataEnd),
       endTokenEnd: eIdx + 9,
       unterminated: false,
-      dictHeader,
+      dictHeader: canonDict,
       filters,
-      isObjStm: /\/Type\s*\/ObjStm\b/.test(dictHeader),
-      isXRefStm: /\/Type\s*\/XRef\b/.test(dictHeader),
-      isEmbeddedFile: /\/Type\s*\/EmbeddedFile\b/.test(dictHeader),
-      isMetadata: /\/Type\s*\/Metadata\b/.test(dictHeader),
-      isFormXObject: /\/Subtype\s*\/Form\b/.test(dictHeader),
-      isImageXObject: /\/Subtype\s*\/Image\b/.test(dictHeader),
+      objNum,
+      isObjStm: /\/Type\s*\/ObjStm\b/.test(canonDict),
+      isXRefStm: /\/Type\s*\/XRef\b/.test(canonDict),
+      isEmbeddedFile: /\/Type\s*\/EmbeddedFile\b/.test(canonDict),
+      isMetadata: /\/Type\s*\/Metadata\b/.test(canonDict),
+      isFormXObject: /\/Subtype\s*\/Form\b/.test(canonDict),
+      isImageXObject,
+      imgWidth,
+      imgHeight,
+      imgBpc,
+      isDeviceRgb,
+      isStrictDeviceRgb,
+      hasImageMask,
+      hasImageTransform,
+      isAllowedCleanImageFilter,
     });
     idx = eIdx + 9;
   }
@@ -206,12 +316,16 @@ export async function inflateFlateSlice(slice, customInflateFn) {
 
 function unescapePdfLiteral(str) {
   return String(str || '')
-    .replace(/\\n/g, '\n')
-    .replace(/\\r/g, '\r')
-    .replace(/\\t/g, '\t')
-    .replace(/\\\(/g, '(')
-    .replace(/\\\)/g, ')')
-    .replace(/\\\\/g, '\\')
+    .replace(/\\([0-7]{1,3}|n|r|t|b|f|\(|\)|\\|\r\n|\r|\n)/g, (_, esc) => {
+      if (esc === 'n') return '\n';
+      if (esc === 'r') return '\r';
+      if (esc === 't') return '\t';
+      if (esc === 'b') return '\b';
+      if (esc === 'f') return '\f';
+      if (esc === '(' || esc === ')' || esc === '\\') return esc;
+      if (esc === '\r\n' || esc === '\r' || esc === '\n') return '';
+      return String.fromCharCode(parseInt(esc, 8) & 0xff);
+    })
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ' ')
     .trim();
 }
@@ -219,16 +333,226 @@ function unescapePdfLiteral(str) {
 function collectObjectHeaders(outsideText) {
   const objNums = new Set();
   const objMap = new Map();
+  let hasDuplicateObjNums = false;
   const re = /(?:^|[\r\n])(\d+)\s+\d+\s+obj\b/g;
   let m;
   while ((m = re.exec(outsideText)) !== null) {
     const num = Number(m[1]);
+    if (objNums.has(num)) hasDuplicateObjNums = true;
     objNums.add(num);
     const endIdx = outsideText.indexOf('endobj', m.index);
-    const body = outsideText.slice(m.index, endIdx > m.index ? endIdx : m.index + 800);
+    const body = outsideText.slice(m.index, endIdx > m.index ? endIdx : outsideText.length);
     if (!objMap.has(num)) objMap.set(num, body);
   }
-  return { objNums, objMap };
+  return { objNums, objMap, hasDuplicateObjNums };
+}
+
+function extractBalancedDict(text, startIdx) {
+  if (text[startIdx] !== '<' || text[startIdx + 1] !== '<') return null;
+  let depth = 0;
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '(') {
+      i++;
+      let pd = 1;
+      while (i < text.length && pd > 0) {
+        if (text[i] === '\\') { i += 2; continue; }
+        if (text[i] === '(') pd++;
+        else if (text[i] === ')') pd--;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '<' && text[i + 1] === '<') {
+      depth++;
+      i += 2;
+      continue;
+    }
+    if (ch === '>' && text[i + 1] === '>') {
+      depth--;
+      i += 2;
+      if (depth === 0) return text.slice(startIdx + 2, i - 2);
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
+
+function resolveDictValue(dictText, key, objMap) {
+  if (!dictText) return null;
+  const re = new RegExp(`/${key}\\s*`);
+  const m = dictText.match(re);
+  if (!m) return null;
+  let idx = m.index + m[0].length;
+  if (dictText[idx] === '<' && dictText[idx + 1] === '<') {
+    return extractBalancedDict(dictText, idx);
+  }
+  const refM = dictText.slice(idx).match(/^(\d+)\s+\d+\s+R\b/);
+  if (refM && objMap) {
+    const target = objMap.get(Number(refM[1]));
+    if (target) {
+      const dStart = target.indexOf('<<');
+      if (dStart >= 0) return extractBalancedDict(target, dStart);
+    }
+  }
+  return null;
+}
+
+function parseBox(text, key) {
+  if (!text) return null;
+  const re = new RegExp(`/${key}\\s*\\[\\s*(-?(?:\\d+\\.?\\d*|\\.\\d+))\\s+(-?(?:\\d+\\.?\\d*|\\.\\d+))\\s+(-?(?:\\d+\\.?\\d*|\\.\\d+))\\s+(-?(?:\\d+\\.?\\d*|\\.\\d+))\\s*\\]`);
+  const m = text.match(re);
+  if (!m) return null;
+  const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]), d = Number(m[4]);
+  if (![a, b, c, d].every(Number.isFinite)) return null;
+  const x0 = Math.min(a, c), y0 = Math.min(b, d), x1 = Math.max(a, c), y1 = Math.max(b, d);
+  if (x1 <= x0 || y1 <= y0) return null;
+  return [x0, y0, x1, y1];
+}
+
+function parseRotate(text) {
+  if (!text) return null;
+  const m = text.match(/\/Rotate\s*([+-]?\d+)\b/);
+  return m ? Number(m[1]) : null;
+}
+
+function parseUserUnit(text) {
+  if (!text) return null;
+  const m = text.match(/\/UserUnit\s*([+-]?(?:\d+\.?\d*|\.\d+))\b/);
+  return m ? Number(m[1]) : null;
+}
+
+function evalFullPageImageRect(ctm, mb) {
+  if (!Array.isArray(ctm) || ctm.length < 6 || !mb) return null;
+  const [a, b, c, d, e, f] = ctm;
+  if (Math.abs(b) > 1e-3 || Math.abs(c) > 1e-3 || a <= 0 || d <= 0) return null;
+  const ix0 = e, iy0 = f, ix1 = e + a, iy1 = f + d;
+  const mbW = mb[2] - mb[0];
+  const mbH = mb[3] - mb[1];
+  if (mbW <= 0 || mbH <= 0) return null;
+  const visW = Math.max(0, Math.min(ix1, mb[2]) - Math.max(ix0, mb[0]));
+  const visH = Math.max(0, Math.min(iy1, mb[3]) - Math.max(iy0, mb[1]));
+  if (visW < 0.85 * mbW || visH < 0.85 * mbH) return null;
+  return [ix0, iy0, ix1, iy1];
+}
+
+function parseContentsRefsFromBlock(block) {
+  const refs = [];
+  const arr = block.match(/\/Contents\s*\[([^\]]*)\]/);
+  if (arr) {
+    for (const r of arr[1].matchAll(/(\d+)\s+\d+\s+R\b/g)) refs.push(Number(r[1]));
+    return refs;
+  }
+  const single = block.match(/\/Contents\s+(\d+)\s+\d+\s+R\b/);
+  if (single) refs.push(Number(single[1]));
+  return refs;
+}
+
+function parseXObjectRefs(pageDict, objMap) {
+  const map = new Map();
+  const resDict = resolveDictValue(pageDict, 'Resources', objMap);
+  if (!resDict) return map;
+  const xobjDict = resolveDictValue(resDict, 'XObject', objMap);
+  if (!xobjDict) return map;
+  const re = /\/([^\s()<>[\]{}/%]+)\s+(\d+)\s+\d+\s+R\b/g;
+  let m;
+  while ((m = re.exec(xobjDict)) !== null) {
+    map.set(m[1], Number(m[2]));
+  }
+  return map;
+}
+
+function resolvePages(outsideText, objMap) {
+  const pages = [];
+  const visited = new Set();
+
+  const parsePageNode = (objNum, body, inheritedMb, inheritedCb, inheritedRot) => {
+    const dStart = body.indexOf('<<');
+    const dictBody = dStart >= 0 ? (extractBalancedDict(body, dStart) || body) : body;
+    const mediaBox = parseBox(dictBody, 'MediaBox') || inheritedMb;
+    const hasCropKey = /\/CropBox\b/.test(dictBody);
+    const parsedCb = parseBox(dictBody, 'CropBox');
+    const cropBox = parsedCb || inheritedCb;
+    const hasRotKey = /\/Rotate\b/.test(dictBody);
+    const rawRot = parseRotate(dictBody);
+    const rotate = rawRot !== null ? rawRot : inheritedRot;
+    const hasUserUnitKey = /\/UserUnit\b/.test(dictBody);
+    const userUnit = parseUserUnit(dictBody);
+    const contentRefs = parseContentsRefsFromBlock(dictBody);
+    const xobjectRefs = parseXObjectRefs(dictBody, objMap);
+    const hasConflictingCropBox = Boolean(
+      (hasCropKey && !parsedCb) ||
+      (cropBox && mediaBox && cropBox.some((v, i) => Math.abs(v - mediaBox[i]) > 1))
+    );
+    const hasNonZeroRotate = Boolean(
+      (hasRotKey && rawRot === null) ||
+      (rotate && ((rotate % 360) !== 0))
+    );
+    const hasNonUnitUserUnit = Boolean(
+      (hasUserUnitKey && userUnit === null) ||
+      (userUnit !== null && Math.abs(userUnit - 1) > 1e-3)
+    );
+    pages.push({
+      objNum,
+      mediaBox,
+      cropBox,
+      rotate,
+      userUnit,
+      hasConflictingCropBox,
+      hasNonZeroRotate,
+      hasNonUnitUserUnit,
+      contentRefs,
+      xobjectRefs,
+    });
+  };
+
+  const walkNode = (objNum, inheritedMb, inheritedCb, inheritedRot) => {
+    if (visited.has(objNum)) return;
+    visited.add(objNum);
+    const body = objMap.get(objNum);
+    if (!body) return;
+    const dStart = body.indexOf('<<');
+    const dictBody = dStart >= 0 ? (extractBalancedDict(body, dStart) || body) : body;
+    const nodeMb = parseBox(dictBody, 'MediaBox') || inheritedMb;
+    const nodeCb = parseBox(dictBody, 'CropBox') || inheritedCb;
+    const rawRot = parseRotate(dictBody);
+    const nodeRot = rawRot !== null ? rawRot : inheritedRot;
+    if (/\/Type\s*\/Pages\b/.test(dictBody)) {
+      const kidsM = dictBody.match(/\/Kids\s*\[([^\]]*)\]/);
+      if (kidsM) {
+        for (const rm of kidsM[1].matchAll(/(\d+)\s+\d+\s+R\b/g)) {
+          walkNode(Number(rm[1]), nodeMb, nodeCb, nodeRot);
+        }
+      }
+      return;
+    }
+    if (/\/Type\s*\/Page\b(?![sS])/.test(dictBody)) {
+      parsePageNode(objNum, body, nodeMb, nodeCb, nodeRot);
+    }
+  };
+
+  // Prefer /Catalog -> /Pages -> /Kids tree traversal
+  for (const [, body] of objMap) {
+    if (/\/Type\s*\/Catalog\b/.test(body)) {
+      const pm = body.match(/\/Pages\s+(\d+)\s+\d+\s+R\b/);
+      if (pm) {
+        walkNode(Number(pm[1]), null, null, null);
+        break;
+      }
+    }
+  }
+
+  // Fallback to /Type /Page objects in outsideText order
+  if (pages.length === 0) {
+    for (const [objNum, body] of objMap) {
+      if (/\/Type\s*\/Page\b(?![sS])/.test(body)) {
+        parsePageNode(objNum, body, null, null, null);
+      }
+    }
+  }
+  return pages;
 }
 
 function parseStartXrefAndValidate(latin1, byteLength) {
@@ -305,69 +629,375 @@ function extractNamedValues(corpus, regex) {
   return out;
 }
 
+function mulLexMatrix(m1, m2) {
+  return [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+}
+
+function decodeHexTokenText(hexStr) {
+  let hex = hexStr.replace(/\s+/g, '');
+  if (!hex) return '';
+  if (hex.length % 2 !== 0) hex += '0';
+  let out = '';
+  for (let i = 0; i < hex.length; i += 2) {
+    const code = parseInt(hex.slice(i, i + 2), 16);
+    if (code >= 0x20 || code === 0x09) out += String.fromCharCode(code);
+  }
+  return out.trim();
+}
+
+function isPdfWs(c) {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 0;
+}
+
+function isPdfDelim(c) {
+  return c === 40 || c === 41 || c === 60 || c === 62 || c === 91 || c === 93 || c === 123 || c === 125 || c === 47 || c === 37;
+}
+
+function readLiteralString(src, startIdx) {
+  let i = startIdx + 1;
+  let depth = 1;
+  while (i < src.length && depth > 0) {
+    const ch = src.charCodeAt(i);
+    if (ch === 92) { // '\\'
+      i += 2;
+      continue;
+    }
+    if (ch === 40) depth++; // '('
+    else if (ch === 41) depth--; // ')'
+    i++;
+  }
+  return { raw: src.slice(startIdx + 1, Math.max(startIdx + 1, i - 1)), next: i };
+}
+
+function readHexOrDict(src, startIdx) {
+  if (src.charCodeAt(startIdx + 1) === 60) {
+    return { type: 'dict_open', value: '<<', next: startIdx + 2 };
+  }
+  const end = src.indexOf('>', startIdx + 1);
+  if (end < 0) return { type: 'hex', value: '', next: src.length };
+  return { type: 'hex', value: src.slice(startIdx + 1, end), next: end + 1 };
+}
+
+function readArrayToken(src, startIdx) {
+  let i = startIdx + 1;
+  const parts = [];
+  while (i < src.length) {
+    const c = src.charCodeAt(i);
+    if (isPdfWs(c)) { i++; continue; }
+    if (c === 37) {
+      while (i < src.length && src.charCodeAt(i) !== 10 && src.charCodeAt(i) !== 13) i++;
+      continue;
+    }
+    if (c === 93) { i++; break; } // ']'
+    if (c === 40) {
+      const lit = readLiteralString(src, i);
+      parts.push(unescapePdfLiteral(lit.raw));
+      i = lit.next;
+      continue;
+    }
+    if (c === 60) {
+      const hd = readHexOrDict(src, i);
+      if (hd.type === 'hex') parts.push(decodeHexTokenText(hd.value));
+      i = hd.next;
+      continue;
+    }
+    if (c === 91) {
+      const nested = readArrayToken(src, i);
+      if (nested.text) parts.push(nested.text);
+      i = nested.next;
+      continue;
+    }
+    i++;
+  }
+  return { text: parts.join(''), next: i };
+}
+
+function tokenizeContentStream(src) {
+  const tokens = [];
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src.charCodeAt(i);
+    if (isPdfWs(c)) { i++; continue; }
+    if (c === 37) { // '%' comment
+      while (i < n && src.charCodeAt(i) !== 10 && src.charCodeAt(i) !== 13) i++;
+      continue;
+    }
+    if (c === 40) { // '(' literal string
+      const lit = readLiteralString(src, i);
+      tokens.push({ type: 'str', value: unescapePdfLiteral(lit.raw) });
+      i = lit.next;
+      continue;
+    }
+    if (c === 60) { // '<' hex or '<<'
+      const hd = readHexOrDict(src, i);
+      if (hd.type === 'hex') tokens.push({ type: 'hex', value: decodeHexTokenText(hd.value) });
+      i = hd.next;
+      continue;
+    }
+    if (c === 62) { // '>' / '>>'
+      i += src.charCodeAt(i + 1) === 62 ? 2 : 1;
+      continue;
+    }
+    if (c === 91) { // '[' array
+      const arr = readArrayToken(src, i);
+      tokens.push({ type: 'arr', value: arr.text });
+      i = arr.next;
+      continue;
+    }
+    if (c === 47) { // '/Name'
+      let j = i + 1;
+      while (j < n && !isPdfWs(src.charCodeAt(j)) && !isPdfDelim(src.charCodeAt(j))) j++;
+      tokens.push({ type: 'name', value: src.slice(i + 1, j) });
+      i = j;
+      continue;
+    }
+    if (c === 93 || c === 123 || c === 125 || c === 41) { i++; continue; }
+
+    let j = i;
+    while (j < n && !isPdfWs(src.charCodeAt(j)) && !isPdfDelim(src.charCodeAt(j))) j++;
+    const word = src.slice(i, j);
+    i = j;
+    if (!word) continue;
+    if (/^-?(?:\d+\.?\d*|\.\d+)$/.test(word)) {
+      tokens.push({ type: 'num', value: Number(word) });
+    } else {
+      tokens.push({ type: 'op', value: word });
+    }
+  }
+  return tokens;
+}
+
 function extractContentStreamSignals(contentText) {
   let hiddenOcrOps = 0;
+  let unsafeOcrTextOps = 0;
+  let visibleTextOps = 0;
+  let vectorPaintOps = 0;
   let microTextHits = 0;
   let invisibleAlphaHits = 0;
   let whiteOnWhiteHits = 0;
   let inlineImageCount = 0;
   const hiddenOcrSnippets = [];
+  const hiddenOcrRuns = [];
+  const imageDraws = [];
 
   if (/(?:^|\s)BI\s[\s\S]*?\sID\s[\s\S]*?\sEI(?:\s|$)/.test(contentText)) {
     inlineImageCount++;
   }
+  if (/\/ca\s+(?:0(?:\.0*)?|\.0+)(?=\s|\/|>>|$)/.test(contentText)) invisibleAlphaHits++;
 
-  let trMode = 0;
-  let fontSize = 12;
-  let fillIsWhite = false;
-  const btRe = /\bBT\b([\s\S]*?)\bET\b/g;
-  let bm;
-  while ((bm = btRe.exec(contentText)) !== null) {
-    const body = bm[1];
-    const tokens = body.match(/(\/[^\s()<>[\]{}/%]+|\((?:\\.|[^\\()])*\)|<[^>]*>|\[[\s\S]*?\]|-?(?:\d+\.?\d*|\.\d+)|[A-Za-z*'"]+)/g) || [];
-    let numBuf = [];
-    let lastLit = '';
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
-      if (/^-?(?:\d+\.?\d*|\.\d+)$/.test(tok)) {
-        numBuf.push(Number(tok));
-        if (numBuf.length > 6) numBuf.shift();
-        continue;
+  const tokens = tokenizeContentStream(contentText);
+  let gs = {
+    ctm: [1, 0, 0, 1, 0, 0],
+    trMode: 0,
+    fontSize: 12,
+    hScale: 100,
+    textRise: 0,
+    charSpace: 0,
+    wordSpace: 0,
+    fillIsWhite: false,
+    leading: 0,
+    textMatrix: [1, 0, 0, 1, 0, 0],
+    textLineMatrix: [1, 0, 0, 1, 0, 0],
+  };
+  const gsStack = [];
+  let inText = false;
+  let textPosDirty = false;
+  let numBuf = [];
+  let lastName = '';
+  let lastStr = '';
+  let lastArrStr = '';
+
+  const pushNum = (v) => {
+    numBuf.push(v);
+    if (numBuf.length > 6) numBuf.shift();
+  };
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type === 'num') { pushNum(tok.value); continue; }
+    if (tok.type === 'name') { lastName = tok.value; continue; }
+    if (tok.type === 'str' || tok.type === 'hex') { lastStr = tok.value; continue; }
+    if (tok.type === 'arr') { lastArrStr = tok.value; continue; }
+
+    const op = tok.value;
+    if (op === 'q') {
+      gsStack.push({
+        ...gs,
+        ctm: gs.ctm.slice(),
+        textMatrix: gs.textMatrix.slice(),
+        textLineMatrix: gs.textLineMatrix.slice(),
+      });
+      numBuf = [];
+    } else if (op === 'Q') {
+      if (gsStack.length > 0) gs = gsStack.pop();
+      numBuf = [];
+    } else if (op === 'cm' && numBuf.length >= 6) {
+      gs.ctm = mulLexMatrix(gs.ctm, numBuf.slice(-6));
+      numBuf = [];
+    } else if (op === 'BT') {
+      inText = true;
+      textPosDirty = false;
+      gs.textMatrix = [1, 0, 0, 1, 0, 0];
+      gs.textLineMatrix = [1, 0, 0, 1, 0, 0];
+      numBuf = [];
+    } else if (op === 'ET') {
+      inText = false;
+      textPosDirty = false;
+      numBuf = [];
+    } else if (op === 'Tr' && numBuf.length >= 1) {
+      gs.trMode = numBuf[numBuf.length - 1];
+      numBuf = [];
+    } else if (op === 'Tf' && numBuf.length >= 1) {
+      gs.fontSize = Math.abs(numBuf[numBuf.length - 1]);
+      numBuf = [];
+    } else if (op === 'Tz' && numBuf.length >= 1) {
+      gs.hScale = Math.abs(numBuf[numBuf.length - 1]);
+      numBuf = [];
+    } else if (op === 'Ts' && numBuf.length >= 1) {
+      gs.textRise = numBuf[numBuf.length - 1];
+      numBuf = [];
+    } else if (op === 'Tc' && numBuf.length >= 1) {
+      gs.charSpace = numBuf[numBuf.length - 1];
+      numBuf = [];
+    } else if (op === 'Tw' && numBuf.length >= 1) {
+      gs.wordSpace = numBuf[numBuf.length - 1];
+      numBuf = [];
+    } else if (op === 'TL' && numBuf.length >= 1) {
+      gs.leading = numBuf[numBuf.length - 1];
+      numBuf = [];
+    } else if (op === 'Tm' && numBuf.length >= 6) {
+      const m = numBuf.slice(-6);
+      gs.textMatrix = m.slice();
+      gs.textLineMatrix = m.slice();
+      textPosDirty = false;
+      numBuf = [];
+    } else if (op === 'Td' && numBuf.length >= 2) {
+      const [tx, ty] = numBuf.slice(-2);
+      gs.textLineMatrix = mulLexMatrix(gs.textLineMatrix, [1, 0, 0, 1, tx, ty]);
+      gs.textMatrix = gs.textLineMatrix.slice();
+      textPosDirty = false;
+      numBuf = [];
+    } else if (op === 'TD' && numBuf.length >= 2) {
+      const [tx, ty] = numBuf.slice(-2);
+      gs.leading = -ty;
+      gs.textLineMatrix = mulLexMatrix(gs.textLineMatrix, [1, 0, 0, 1, tx, ty]);
+      gs.textMatrix = gs.textLineMatrix.slice();
+      textPosDirty = false;
+      numBuf = [];
+    } else if (op === 'T*') {
+      gs.textLineMatrix = mulLexMatrix(gs.textLineMatrix, [1, 0, 0, 1, 0, -gs.leading]);
+      gs.textMatrix = gs.textLineMatrix.slice();
+      textPosDirty = false;
+      numBuf = [];
+    } else if (op === 'rg' && numBuf.length >= 3) {
+      const [r, g, b] = numBuf.slice(-3);
+      gs.fillIsWhite = (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.96;
+      numBuf = [];
+    } else if (op === 'g' && numBuf.length >= 1) {
+      gs.fillIsWhite = numBuf[numBuf.length - 1] > 0.96;
+      numBuf = [];
+    } else if (op === 'k' && numBuf.length >= 4) {
+      const [c, m, y, k] = numBuf.slice(-4);
+      const lum = 0.2126 * (1 - c) * (1 - k) + 0.7152 * (1 - m) * (1 - k) + 0.0722 * (1 - y) * (1 - k);
+      gs.fillIsWhite = lum > 0.96;
+      numBuf = [];
+    } else if (!inText && op === 'Do' && lastName) {
+      imageDraws.push({
+        name: lastName,
+        ctm: gs.ctm.slice(),
+        widthPt: Math.hypot(gs.ctm[0], gs.ctm[1]),
+        heightPt: Math.hypot(gs.ctm[2], gs.ctm[3]),
+      });
+      lastName = '';
+      numBuf = [];
+    } else if (
+      op === 'f' || op === 'F' || op === 'f*' || op === 'B' || op === 'B*' || op === 'b' || op === 'b*' || op === 'S' || op === 's' || op === 'sh'
+    ) {
+      vectorPaintOps++;
+      numBuf = [];
+    } else if (op === 'Tj' || op === 'TJ' || op === "'" || op === '"') {
+      if (op === "'" || op === '"') {
+        gs.textLineMatrix = mulLexMatrix(gs.textLineMatrix, [1, 0, 0, 1, 0, -gs.leading]);
+        gs.textMatrix = gs.textLineMatrix.slice();
+        textPosDirty = false;
       }
-      if (tok.startsWith('(') && tok.endsWith(')')) {
-        lastLit = unescapePdfLiteral(tok.slice(1, -1));
-        continue;
-      }
-      if (tok === 'Tr' && numBuf.length >= 1) {
-        trMode = numBuf[numBuf.length - 1];
-        numBuf = [];
-      } else if (tok === 'Tf' && numBuf.length >= 1) {
-        fontSize = Math.abs(numBuf[numBuf.length - 1]);
-        numBuf = [];
-      } else if (tok === 'rg' && numBuf.length >= 3) {
-        const [r, g, b] = numBuf.slice(-3);
-        fillIsWhite = (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.96;
-        numBuf = [];
-      } else if (tok === 'g' && numBuf.length >= 1) {
-        fillIsWhite = numBuf[numBuf.length - 1] > 0.96;
-        numBuf = [];
-      } else if (tok === 'Tj' || tok === 'TJ' || tok === "'" || tok === '"') {
-        if (trMode === 3) {
-          hiddenOcrOps++;
-          if (lastLit && hiddenOcrSnippets.length < 20) hiddenOcrSnippets.push(lastLit);
+      const text = (op === 'TJ' ? lastArrStr : lastStr).trim();
+      const tm = mulLexMatrix(gs.ctm, gs.textMatrix);
+      const x = tm[4];
+      const y = tm[5];
+      const scaledFont = gs.fontSize * Math.hypot(tm[2], tm[3]);
+      const hEffSize = gs.fontSize * Math.hypot(tm[0], tm[1]) * (gs.hScale / 100);
+      const effSize = Math.max(scaledFont, 0.01);
+      if (gs.trMode === 3) {
+        hiddenOcrOps++;
+        const isUnsafePos =
+          op === 'TJ' ||
+          Math.abs(gs.textRise) > 1e-3 ||
+          Math.abs(gs.charSpace) > 1e-3 ||
+          Math.abs(gs.wordSpace) > 1e-3 ||
+          Math.abs(tm[1]) > 1e-3 ||
+          Math.abs(tm[2]) > 1e-3 ||
+          tm[0] <= 0 ||
+          tm[3] <= 0 ||
+          textPosDirty;
+        if (isUnsafePos) unsafeOcrTextOps++;
+        if (text) {
+          if (hiddenOcrSnippets.length < 20) hiddenOcrSnippets.push(text);
+          const w = Math.max(effSize * 0.68 * text.length * (gs.hScale / 100), 4);
+          hiddenOcrRuns.push({
+            text,
+            x,
+            y,
+            bbox: [x, y - 0.2 * effSize, x + w, y + 0.85 * effSize],
+            fontSize: scaledFont,
+          });
         }
-        if (fontSize > 0 && fontSize < 2.2) microTextHits++;
-        if (fillIsWhite) whiteOnWhiteHits++;
-        numBuf = [];
-        lastLit = '';
-      } else if (!tok.startsWith('<') && !tok.startsWith('[') && !tok.startsWith('/')) {
-        numBuf = [];
+      } else {
+        visibleTextOps++;
       }
+      if (
+        gs.fontSize < 2.2 ||
+        scaledFont < 2.2 ||
+        gs.hScale < 10 ||
+        hEffSize < 0.5
+      ) {
+        microTextHits++;
+      }
+      if (gs.fillIsWhite) whiteOnWhiteHits++;
+      textPosDirty = true;
+      numBuf = [];
+      lastStr = '';
+      lastArrStr = '';
+    } else if (op === 'BI') {
+      inlineImageCount++;
+      while (i < tokens.length && tokens[i].value !== 'EI') i++;
+      numBuf = [];
+    } else {
+      numBuf = [];
     }
   }
 
-  if (/\/ca\s+0(?:\.0+)?\b/.test(contentText)) invisibleAlphaHits++;
-  return { hiddenOcrOps, microTextHits, invisibleAlphaHits, whiteOnWhiteHits, inlineImageCount, hiddenOcrSnippets };
+  return {
+    hiddenOcrOps,
+    unsafeOcrTextOps,
+    visibleTextOps,
+    vectorPaintOps,
+    microTextHits,
+    invisibleAlphaHits,
+    whiteOnWhiteHits,
+    inlineImageCount,
+    hiddenOcrSnippets,
+    hiddenOcrRuns,
+    imageDraws,
+  };
 }
 
 function extractPriorRevisionSnippets(latin1, isLinearized, eofCount, priorRevisionContentTexts = []) {
@@ -402,7 +1032,9 @@ function extractPriorRevisionSnippets(latin1, isLinearized, eofCount, priorRevis
 }
 
 export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
-  const bytes = inputBytes instanceof Uint8Array ? inputBytes : new Uint8Array(inputBytes);
+  const bytes = inputBytes instanceof Uint8Array
+    ? new Uint8Array(inputBytes.buffer, inputBytes.byteOffset, inputBytes.byteLength)
+    : new Uint8Array(inputBytes);
   const inflateFn = opts.inflateFn || null;
   const failClosedReasons = [];
   const notChecked = [];
@@ -426,9 +1058,11 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
   const intervals = findStreamIntervals(latin1);
   if (intervals.some((iv) => iv.unterminated)) failClosedReasons.push('unterminated_stream');
   const outsideText = buildOutsideStreamText(latin1, intervals);
-  const { objNums, objMap } = collectObjectHeaders(outsideText);
+  const canonOutside = canonicalizePdfSyntax(outsideText);
+  const { objNums, objMap, hasDuplicateObjNums: dupObjHeaders } = collectObjectHeaders(canonOutside);
+  let hasDuplicateObjNums = dupObjHeaders;
 
-  const eofMatches = outsideText.match(/%%EOF/g);
+  const eofMatches = canonOutside.match(/%%EOF/g);
   const eofCount = eofMatches ? eofMatches.length : 0;
   if (eofCount === 0) failClosedReasons.push('missing_eof');
 
@@ -437,8 +1071,8 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
     for (let i = 0; i < xrefInfo.errors.length; i++) failClosedReasons.push(xrefInfo.errors[i]);
   }
 
-  const hasObjStm = intervals.some((iv) => iv.isObjStm) || /\/Type\s*\/ObjStm\b/.test(outsideText);
-  const contentRefs = extractPageContentsRefs(outsideText);
+  const hasObjStm = intervals.some((iv) => iv.isObjStm) || /\/Type\s*\/ObjStm\b/.test(canonOutside);
+  const contentRefs = extractPageContentsRefs(canonOutside);
   const danglingRefs = [];
   if (!hasObjStm) {
     for (let i = 0; i < contentRefs.length; i++) {
@@ -447,19 +1081,23 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
     if (danglingRefs.length > 0) failClosedReasons.push(`dangling_contents_ref:${danglingRefs.join(',')}`);
   }
 
-  const hasEncrypt = /\/Encrypt\b/.test(outsideText);
+  const hasEncrypt = /\/Encrypt\b/.test(canonOutside);
   if (hasEncrypt) notChecked.push('encrypted_streams');
 
   const inflatedTexts = [];
   const objStmTexts = [];
   const contentStreamTexts = [];
   const priorRevisionContentTexts = [];
+  const streamByObjNum = new Map();
   const firstEofIdx = latin1.indexOf('%%EOF');
   const unsupportedFilters = [];
   const corruptStreams = [];
   const formXObjectStreams = [];
   const hiddenOcrSnippets = [];
   let hiddenOcrOpsRaw = 0;
+  let unsafeOcrTextOpsRaw = 0;
+  let visibleTextOpsRaw = 0;
+  let vectorPaintOpsRaw = 0;
   let microTextRaw = 0;
   let whiteOnWhiteRaw = 0;
   let inlineImagesRaw = 0;
@@ -470,6 +1108,10 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
     if (iv.unterminated || iv.dataEnd <= iv.dataStart) continue;
     const rawSlice = bytes.subarray(iv.dataStart, iv.dataEnd);
     const isImagePayload = iv.isImageXObject;
+    if (isImagePayload && iv.objNum !== null) {
+      if (streamByObjNum.has(iv.objNum)) hasDuplicateObjNums = true;
+      streamByObjNum.set(iv.objNum, { iv, text: null, rawSlice, signals: null });
+    }
     let decoded = rawSlice;
     let decodedOk = true;
     let filterUnsupported = false;
@@ -536,7 +1178,14 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
         contentStreamTexts.push(cleaned);
         if (firstEofIdx >= 0 && iv.sIdx < firstEofIdx) priorRevisionContentTexts.push(cleaned);
         const sig = extractContentStreamSignals(cleaned);
+        if (iv.objNum !== null) {
+          if (streamByObjNum.has(iv.objNum)) hasDuplicateObjNums = true;
+          streamByObjNum.set(iv.objNum, { iv, text: cleaned, rawSlice, signals: sig });
+        }
         hiddenOcrOpsRaw += sig.hiddenOcrOps;
+        unsafeOcrTextOpsRaw += sig.unsafeOcrTextOps;
+        visibleTextOpsRaw += sig.visibleTextOps;
+        vectorPaintOpsRaw += sig.vectorPaintOps;
         microTextRaw += sig.microTextHits;
         whiteOnWhiteRaw += sig.whiteOnWhiteHits;
         inlineImagesRaw += sig.inlineImageCount;
@@ -549,14 +1198,15 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
 
   const inflatedCombined = inflatedTexts.join('\n');
   const objStmCombined = objStmTexts.join('\n');
-  const structuralCorpus = outsideText + '\n' + objStmCombined;
+  const canonObjStm = canonicalizePdfSyntax(objStmCombined);
+  const structuralCorpus = canonOutside + '\n' + canonObjStm;
 
-  const isLinearized = /\/Linearized\b/.test(latin1.slice(0, 1024));
-  const hasPrev = /\/Prev\b/.test(outsideText);
+  const isLinearized = /\/Linearized\b/.test(canonicalizePdfSyntax(latin1.slice(0, 1024)));
+  const hasPrev = /\/Prev\b/.test(canonOutside);
   const hasDigitalSignature = /\/Type\s*\/Sig\b/.test(structuralCorpus) || /\/ByteRange\s*\[/.test(structuralCorpus);
   const hasClipPath = contentStreamTexts.some((s) => /(?:^|[\s\r\n])W\*?\s+n(?:[\s\r\n]|$)/.test(s));
-  const hasInfo = /\/Info\b/.test(outsideText);
-  const hasXmp = /\/Type\s*\/Metadata\b/.test(outsideText) || /<x:xmpmeta\b/i.test(inflatedCombined) || /<x:xmpmeta\b/i.test(outsideText);
+  const hasInfo = /\/Info\b/.test(canonOutside);
+  const hasXmp = /\/Type\s*\/Metadata\b/.test(canonOutside) || /<x:xmpmeta\b/i.test(inflatedCombined) || /<x:xmpmeta\b/i.test(canonOutside);
   const hasOutlines = /\/Outlines\b/.test(structuralCorpus);
   const hasAcroForm = /\/AcroForm\b/.test(structuralCorpus);
   const hasWidgets = /\/Subtype\s*\/Widget\b/.test(structuralCorpus);
@@ -568,7 +1218,7 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
   const hasFormXObject = intervals.some((iv) => iv.isFormXObject) || /\/Subtype\s*\/Form\b/.test(structuralCorpus);
   const hasType3 = /\/Subtype\s*\/Type3\b/.test(structuralCorpus);
   const hasToUnicode = /\/ToUnicode\b/.test(structuralCorpus);
-  const hasZeroAlphaGState = /\/ca\s+0(?:\.0+)?\b/.test(structuralCorpus);
+  const hasZeroAlphaGState = /\/ca\s+(?:0(?:\.0*)?|\.0+)(?=\s|\/|>>|$)/.test(structuralCorpus);
   const hasSuspiciousAnnots = /\/Subtype\s*\/(Square|Highlight|Ink|Redact|FreeText|Text|Polygon|PolyLine)\b/.test(structuralCorpus);
 
   const infoEntries = extractInfoEntries(structuralCorpus, objMap);
@@ -584,6 +1234,139 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
   const pageCountMatches = structuralCorpus.match(/\/Type\s*\/Page\b(?![sS])/g);
   const countPropMatch = structuralCorpus.match(/\/Type\s*\/Pages\b[\s\S]{0,200}?\/Count\s+(\d+)/);
   const pageCountEstimate = countPropMatch ? Number(countPropMatch[1]) : (pageCountMatches ? pageCountMatches.length : 0);
+
+  const resolvedPages = resolvePages(canonOutside, objMap);
+  const pageHiddenOcrRuns = [];
+  const pageRgbBitmaps = [];
+  let pagesWithFullPageBitmap = 0;
+  let offpageHiddenOcrRaw = 0;
+  let resolvedVectorPaintOps = 0;
+  let resolvedVisibleTextOps = 0;
+  let resolvedHiddenOcrOps = 0;
+
+  for (let pIdx = 0; pIdx < resolvedPages.length; pIdx++) {
+    const pg = resolvedPages[pIdx];
+    const mb = pg.mediaBox;
+    const imageDraws = [];
+    const runs = [];
+    let pgVectorPaintOps = 0;
+    let pgVisibleTextOps = 0;
+    let pgHiddenOcrOps = 0;
+
+    if (pg.contentRefs.length > 1) {
+      const combinedText = pg.contentRefs
+        .map((ref) => streamByObjNum.get(ref)?.text || '')
+        .filter(Boolean)
+        .join('\n');
+      const sig = extractContentStreamSignals(combinedText);
+      imageDraws.push(...sig.imageDraws);
+      runs.push(...sig.hiddenOcrRuns);
+      pgVectorPaintOps = sig.vectorPaintOps;
+      pgVisibleTextOps = sig.visibleTextOps;
+      pgHiddenOcrOps = sig.hiddenOcrOps;
+    } else if (pg.contentRefs.length === 1) {
+      const entry = streamByObjNum.get(pg.contentRefs[0]);
+      if (entry && entry.signals) {
+        imageDraws.push(...entry.signals.imageDraws);
+        runs.push(...entry.signals.hiddenOcrRuns);
+        pgVectorPaintOps = entry.signals.vectorPaintOps;
+        pgVisibleTextOps = entry.signals.visibleTextOps;
+        pgHiddenOcrOps = entry.signals.hiddenOcrOps;
+      }
+    }
+
+    resolvedVectorPaintOps += pgVectorPaintOps;
+    resolvedVisibleTextOps += pgVisibleTextOps;
+    resolvedHiddenOcrOps += pgHiddenOcrOps;
+
+    let offpageHiddenOcr = 0;
+    if (mb) {
+      for (let r = 0; r < runs.length; r++) {
+        const run = runs[r];
+        if (run.x < mb[0] - 2 || run.x > mb[2] + 2 || run.y < mb[1] - 2 || run.y > mb[3] + 2) {
+          offpageHiddenOcr++;
+        }
+      }
+    }
+    offpageHiddenOcrRaw += offpageHiddenOcr;
+
+    let fullPageImgEntry = null;
+    let imgRect = null;
+    if (
+      mb &&
+      !pg.hasConflictingCropBox &&
+      !pg.hasNonZeroRotate &&
+      !pg.hasNonUnitUserUnit &&
+      imageDraws.length === 1
+    ) {
+      const draw = imageDraws[0];
+      const rect = evalFullPageImageRect(draw.ctm, mb);
+      if (rect) {
+        const imgObjNum = pg.xobjectRefs.get(draw.name);
+        if (imgObjNum !== undefined) {
+          const imgEntry = streamByObjNum.get(imgObjNum);
+          if (
+            imgEntry &&
+            imgEntry.iv.isImageXObject &&
+            imgEntry.iv.isStrictDeviceRgb &&
+            imgEntry.iv.imgBpc === 8 &&
+            !imgEntry.iv.hasImageTransform &&
+            imgEntry.iv.isAllowedCleanImageFilter &&
+            imgEntry.iv.imgWidth >= 64 &&
+            imgEntry.iv.imgHeight >= 64
+          ) {
+            fullPageImgEntry = imgEntry;
+            imgRect = rect;
+          }
+        }
+      }
+    }
+
+    pg.hasFullPageBitmap = Boolean(fullPageImgEntry);
+    pg.offpageHiddenOcr = offpageHiddenOcr;
+    if (pg.hasFullPageBitmap) pagesWithFullPageBitmap++;
+    pageHiddenOcrRuns.push({ mediaBox: mb, imageRect: imgRect, runs });
+
+    let bitmap = null;
+    if (hiddenOcrOpsRaw > 0 && fullPageImgEntry) {
+      const iv = fullPageImgEntry.iv;
+      const expectedRgb = iv.imgWidth * iv.imgHeight * 3;
+      if (
+        iv.isDeviceRgb &&
+        iv.imgBpc === 8 &&
+        iv.filters.length === 1 &&
+        (iv.filters[0] === 'FlateDecode' || iv.filters[0] === 'Fl') &&
+        expectedRgb > 0 &&
+        expectedRgb <= 64 * 1024 * 1024
+      ) {
+        const inflated = await inflateFlateSlice(fullPageImgEntry.rawSlice, inflateFn);
+        if (inflated && inflated.length === expectedRgb) {
+          bitmap = { width: iv.imgWidth, height: iv.imgHeight, rgb: inflated };
+        }
+      }
+    }
+    pageRgbBitmaps.push(bitmap);
+  }
+
+  const finalVisibleTextOpsRaw = Math.max(visibleTextOpsRaw, resolvedVisibleTextOps);
+  const finalVectorPaintOpsRaw = Math.max(vectorPaintOpsRaw, resolvedVectorPaintOps);
+
+  const cleanSearchableOcrStructure = Boolean(
+    hiddenOcrOpsRaw > 0 &&
+    !hasDuplicateObjNums &&
+    unsafeOcrTextOpsRaw === 0 &&
+    resolvedHiddenOcrOps === hiddenOcrOpsRaw &&
+    pageCountEstimate >= 1 &&
+    resolvedPages.length === pageCountEstimate &&
+    resolvedPages.every((p) => p.hasFullPageBitmap && p.offpageHiddenOcr === 0) &&
+    finalVisibleTextOpsRaw === 0 &&
+    finalVectorPaintOpsRaw === 0 &&
+    offpageHiddenOcrRaw === 0 &&
+    microTextRaw === 0 &&
+    whiteOnWhiteRaw === 0 &&
+    inlineImagesRaw === 0 &&
+    !hasZeroAlphaGState
+  );
 
   const rawOverlayInFormXObj = formXObjectStreams.some((fs) => {
     const hasText = /\b(Tj|TJ)\b/.test(fs);
@@ -612,6 +1395,8 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
     danglingRefs,
     unsupportedFilters,
     corruptStreams,
+    pageHiddenOcrRuns,
+    pageRgbBitmaps,
     flags: {
       hasInfo,
       hasXmp,
@@ -635,6 +1420,13 @@ export async function lexAndValidatePdfBytes(inputBytes, opts = {}) {
       hasSuspiciousAnnots,
       suspiciousAnnotCount: annotMatches ? annotMatches.length : 0,
       hiddenOcrOpsRaw,
+      unsafeOcrTextOpsRaw,
+      hasDuplicateObjNums,
+      visibleTextOpsRaw: finalVisibleTextOpsRaw,
+      vectorPaintOpsRaw: finalVectorPaintOpsRaw,
+      offpageHiddenOcrRaw,
+      pagesWithFullPageBitmap,
+      cleanSearchableOcrStructure,
       microTextRaw,
       whiteOnWhiteRaw,
       inlineImagesRaw,

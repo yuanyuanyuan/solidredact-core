@@ -16,9 +16,9 @@ We explicitly list what is **Checked** and **Not checked** (for example, text ba
 
 ## Modules (`src/`)
 
-- `pdf-lexer.mjs`: Independent raw-byte PDF lexical/structural validator (`xref`/`startxref`/`%%EOF`/`/Prev`, dangling `/Contents`, `/FlateDecode`, `/ASCII85Decode`, `/ASCIIHexDecode`, `/ObjStm`, `/Encrypt`, `/Info`, `/Metadata`, `/Outlines`, `/AcroForm`, `/Widget`, `/EmbeddedFiles`, `/JavaScript`, `/OCProperties`, `/ActualText`, `/URI`, annotations).
-- `pdf-writer.mjs`: Pure-JS ISO 32000-1 single-revision bitmap PDF builder (`jpeg` `/DCTDecode` and lossless `rgb_flate` `/FlateDecode`) emitting **1 `%%EOF`** and **0** metadata/forms/outlines/producer objects.
-- `xray-12.mjs`: 12-point X-Ray detector (`X01`–`X12`), default-masked secret previews (`maskSecret`), explicit `checked[]` / `notChecked[]` manifests, and `tryRecoverHiddenData` probe.
+- `pdf-lexer.mjs`: Independent raw-byte PDF lexical/structural validator (`xref`/`startxref`/`%%EOF`/`/Prev`, dangling `/Contents`, `/FlateDecode`, `/ASCII85Decode`, `/ASCIIHexDecode`, `/ObjStm`, `/Encrypt`, `/Info`, `/Metadata`, `/Outlines`, `/AcroForm`, `/Widget`, `/EmbeddedFiles`, `/JavaScript`, `/OCProperties`, `/ActualText`, `/URI`, annotations, page-tree media/bitmap resolution, and content-stream `3 Tr` / vector-paint signals).
+- `pdf-writer.mjs`: Pure-JS ISO 32000-1 single-revision bitmap PDF builder (`buildCleanBitmapPdf`) and clean post-burn searchable PDF builder (`buildCleanSearchablePdf` with WinAnsi `3 Tr` OCR layer and defense-in-depth `redactBoxes` filtering) emitting **1 `%%EOF`** and **0** metadata/forms/outlines/producer objects.
+- `xray-12.mjs`: 12-point X-Ray detector (`X01`–`X12`), default-masked secret previews (`maskSecret`), explicit `checked[]` / `notChecked[]` manifests, `X04_hidden_ocr_3tr` post-burn searchable OCR distinction (downgraded to `severity: 'info'` + `advisories: ['clean_searchable_ocr_layer_present']` only when single-revision `1 %%EOF`, zero metadata/overlays/vector paints, full-page bitmaps, and zero `3 Tr` black-box pixel overlaps), and `tryRecoverHiddenData` probe.
 - `image-core.mjs`: JPEG/PNG/WebP EXIF/GPS/embedded thumbnail/Acropalypse trailing-byte scanner, calibrated Gamma 0.35 highlighter X-Ray (`DARK_LUMA_CUTOFF = 85`, `>= 0.5%` min-4 pixel luma `< 20` gate), and `verifyOpaqueBlackRects`.
 - `sample-builder.mjs`: Deterministic zero-dependency booby-trapped sample PDF generator.
 
@@ -33,4 +33,13 @@ PDFJS_VENDOR_DIR=/path/to/pdfjs-dist/legacy/build npm test
 
 # External non-JS forensic verification (PyMuPDF + Pillow + auto-detected qpdf/pdftotext/pypdf/exiftool)
 npm run forensics
+
+# Verify deterministic LF-normalized golden forensic suite SHA-256 (forensics/golden-suite.json)
+npm run check:forensic-hash
 ```
+
+## X04 Clean Searchable OCR Semantics
+
+A PDF containing invisible `3 Tr` OCR text fails `X04_hidden_ocr_3tr` (`critical`, `LEAKS_FOUND`) unless **every** structural check passes: single revision (`1 %%EOF`, no `/Prev`, not linearized), zero metadata/forms/annotations/outlines/scripts/embedded files/ObjStm/Form XObjects/Type3/ToUnicode, zero visible vector text ops, zero vector path painting ops, every page paints a full-page bitmap (`>= 64x64` px covering `>= 85%` of MediaBox), zero off-page `3 Tr` words, and zero `3 Tr` words overlapping burned `#000000` pixel rectangles.
+
+When all structural checks pass and lossless `rgb_flate` bitmaps (or caller-supplied `opts.pageBitmaps`) are inspected, `checked` includes `X04_raster_blackbox_overlap`. When compressed JPEG bitmaps are scanned without `opts.pageBitmaps`, `notChecked` explicitly includes `searchable_ocr_vs_raster_blackbox_pixels` alongside `raster_baked_text_ocr`.

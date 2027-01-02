@@ -44,6 +44,9 @@ jobs:
       - name: Run clean-room static audit
         run: npm run audit:clean-room
 
+      - name: Verify golden forensic suite hash
+        run: npm run check:forensic-hash
+
       - name: Run core tests (isolated)
         run: npm test
 
