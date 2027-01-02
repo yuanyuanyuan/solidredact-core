@@ -1,6 +1,6 @@
 {
   "name": "@solidredact/core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-DOM, zero-network PDF 12-point X-Ray detector, Fail-Closed lexical validator, single-revision clean bitmap & searchable PDF writers, and image EXIF/Acropalypse/highlighter analyzer.",
   "type": "module",
   "main": "./src/index.mjs",

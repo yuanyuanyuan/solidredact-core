@@ -188,6 +188,7 @@ test('Clean bitmap PDF writer: RGB-Flate & JPEG outputs pass X-Ray CLEAN, 1 %%EO
 
   // Opaque black verifier check
   const rgba = new Uint8Array(16 * 16 * 4);
+  for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
   assert.equal(verifyOpaqueBlackRects(rgba, 16, 16, [{ x: 2, y: 2, w: 8, h: 8 }]).ok, true);
   rgba[(4 * 16 + 4) * 4] = 12;
   assert.equal(verifyOpaqueBlackRects(rgba, 16, 16, [{ x: 2, y: 2, w: 8, h: 8 }]).ok, false);
@@ -1031,4 +1032,134 @@ test('Interrogate 13-class hardening: /Decode, non-DeviceRGB, positioning/rotati
   } finally {
     fs.rmSync(tmpHashDir, { recursive: true, force: true });
   }
+});
+
+test('image-core v0.2.1: opaque alpha, PNG iCCP, WebP post-RIFF/thumb, dual-pass, transparent PNG, strip/tilted/joined highlighter X-Ray', () => {
+  // 1. Opaque black alpha enforcement
+  const a0 = new Uint8ClampedArray(20 * 20 * 4);
+  assert.equal(verifyOpaqueBlackRects(a0, 20, 20, [{ x: 2, y: 2, w: 10, h: 10 }]).ok, false);
+  const a128 = new Uint8ClampedArray(20 * 20 * 4);
+  for (let i = 3; i < a128.length; i += 4) a128[i] = 128;
+  const r128 = verifyOpaqueBlackRects(a128, 20, 20, [{ x: 2, y: 2, w: 10, h: 10 }]);
+  assert.equal(r128.ok, false);
+  assert.equal(r128.nonOpaqueAlphaPixels, 100);
+  const a255 = new Uint8ClampedArray(20 * 20 * 4);
+  for (let i = 3; i < a255.length; i += 4) a255[i] = 255;
+  assert.equal(verifyOpaqueBlackRects(a255, 20, 20, [{ x: 2, y: 2, w: 10, h: 10 }]).ok, true);
+
+  // 2. PNG iCCP chunk
+  const makeChunk = (t, d) => {
+    const out = Buffer.alloc(12 + d.length);
+    out.writeUInt32BE(d.length, 0);
+    out.write(t, 4, 'ascii');
+    d.copy(out, 8);
+    return out;
+  };
+  const pngIccp = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    makeChunk('IHDR', Buffer.alloc(13)),
+    makeChunk('iCCP', Buffer.from('sRGB\0\0\x78\x9c', 'latin1')),
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const iccpRes = scanImageMetadataCore(pngIccp);
+  assert.equal(iccpRes.hasMetadata, true);
+  assert.ok(iccpRes.findings.some((f) => f.markerOrChunk === 'iCCP' && f.category === 'ICC Profile'));
+
+  // 3. WebP post-RIFF trailing bytes + embedded JPEG thumbnail in EXIF
+  const exifPayload = Buffer.concat([Buffer.from('Exif\0\0II'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]), Buffer.alloc(10)]);
+  const riffBody = Buffer.concat([
+    Buffer.from('WEBP', 'ascii'),
+    Buffer.from('EXIF', 'ascii'),
+    (() => { const b = Buffer.alloc(4); b.writeUInt32LE(exifPayload.length, 0); return b; })(),
+    exifPayload,
+    exifPayload.length & 1 ? Buffer.alloc(1) : Buffer.alloc(0),
+  ]);
+  const riffHdr = Buffer.alloc(8);
+  riffHdr.write('RIFF', 0, 'ascii');
+  riffHdr.writeUInt32LE(riffBody.length, 4);
+  const webpPoisoned = Buffer.concat([riffHdr, riffBody, Buffer.alloc(64, 0x42)]);
+  const wRes = scanImageMetadataCore(webpPoisoned);
+  assert.equal(wRes.hasAcropalypseTrailing, true);
+  assert.equal(wRes.trailingBytes, 64);
+  assert.equal(wRes.hasEmbeddedThumbnail, true);
+  assert.ok(wRes.findings.some((f) => f.markerOrChunk === 'Post-RIFF'));
+
+  // Synthetic highlighter helper matching rendered text pulse texture under translucent black
+  const drawStrip = (rgba, w, h, x0, y0, bw, bh, alpha, { transparentBg = false, tilt = 0 } = {}) => {
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        const px = Math.round(x0 + x);
+        const py = Math.round(y0 + y + x * tilt);
+        if (px < 0 || py < 0 || px >= w || py >= h) continue;
+        // Alternate dense vertical glyph-like strokes (black text) vs background
+        const inGlyph = (x % 6 < 2) && (y >= 2 && y < bh - 2) && (y % 4 < 3);
+        const srcGray = inGlyph ? 15 : 255;
+        const idx = (py * w + px) * 4;
+        if (transparentBg) {
+          // Only stroke exists on transparent PNG background
+          const outA = inGlyph ? 1 : alpha;
+          const outR = inGlyph ? Math.round(15 * (1 - alpha)) : 0;
+          rgba[idx] = outR; rgba[idx + 1] = outR; rgba[idx + 2] = outR; rgba[idx + 3] = Math.round(outA * 255);
+        } else {
+          const out = Math.round(srcGray * (1 - alpha));
+          rgba[idx] = out; rgba[idx + 1] = out; rgba[idx + 2] = out; rgba[idx + 3] = 255;
+        }
+      }
+    }
+  };
+  const makeWhite = (w, h) => {
+    const b = new Uint8ClampedArray(w * h * 4);
+    b.fill(255);
+    return b;
+  };
+
+  // 4a. Dual dark (0.72) + medium (0.50) leaks both detected
+  const dual = makeWhite(320, 180);
+  drawStrip(dual, 320, 180, 20, 24, 220, 28, 0.50);
+  drawStrip(dual, 320, 180, 20, 96, 220, 28, 0.72);
+  const dualRes = analyzeImageHighlighterCore(dual, 320, 180);
+  assert.equal(dualRes.hasHighlighterLeak, true);
+  assert.ok(dualRes.suspectCount >= 2, `Expected >=2 dual leaks, got ${dualRes.suspectCount}`);
+
+  // 4b. Transparent-background PNG leak
+  const trans = new Uint8ClampedArray(320 * 120 * 4);
+  drawStrip(trans, 320, 120, 20, 40, 220, 28, 0.72, { transparentBg: true });
+  assert.equal(analyzeImageHighlighterCore(trans, 320, 120).hasHighlighterLeak, true);
+
+  // 4c. Single-line 15px translucent strip
+  const strip15 = makeWhite(320, 100);
+  drawStrip(strip15, 320, 100, 20, 40, 220, 15, 0.72);
+  assert.equal(analyzeImageHighlighterCore(strip15, 320, 100).hasHighlighterLeak, true);
+
+  // 4d. Tilted (~3 deg) and two-line joined translucent strokes
+  const tilted = makeWhite(360, 140);
+  drawStrip(tilted, 360, 140, 20, 50, 240, 28, 0.72, { tilt: 0.055 });
+  assert.equal(analyzeImageHighlighterCore(tilted, 360, 140).hasHighlighterLeak, true);
+
+  const joined = makeWhite(320, 160);
+  drawStrip(joined, 320, 160, 20, 30, 220, 28, 0.72);
+  drawStrip(joined, 320, 160, 20, 92, 220, 28, 0.72);
+  drawStrip(joined, 320, 160, 20, 58, 20, 34, 0.72); // left connector creates C-shape with white interior
+  assert.equal(analyzeImageHighlighterCore(joined, 320, 160).hasHighlighterLeak, true);
+
+  // 4e. Negative controls: solid opaque #000, all-zero transparent PNG, dark-mode card with white text
+  const solid = makeWhite(320, 120);
+  for (let y = 24; y < 96; y++) for (let x = 20; x < 300; x++) {
+    const i = (y * 320 + x) * 4; solid[i] = solid[i + 1] = solid[i + 2] = 0; solid[i + 3] = 255;
+  }
+  assert.equal(analyzeImageHighlighterCore(solid, 320, 120).hasHighlighterLeak, false);
+  assert.equal(analyzeImageHighlighterCore(new Uint8ClampedArray(120 * 80 * 4), 120, 80).hasHighlighterLeak, false);
+
+  const darkCard = new Uint8ClampedArray(320 * 120 * 4);
+  for (let y = 0; y < 120; y++) for (let x = 0; x < 320; x++) {
+    const i = (y * 320 + x) * 4;
+    const inside = x >= 16 && x < 304 && y >= 16 && y < 104;
+    darkCard[i] = inside ? 31 : 20; darkCard[i + 1] = inside ? 38 : 24; darkCard[i + 2] = inside ? 51 : 32; darkCard[i + 3] = 255;
+  }
+  for (let y = 48; y < 68; y++) for (let x = 32; x < 240; x++) {
+    if ((x % 8 < 3) && (y % 5 < 3)) {
+      const i = (y * 320 + x) * 4; darkCard[i] = 248; darkCard[i + 1] = 250; darkCard[i + 2] = 252;
+    }
+  }
+  assert.equal(analyzeImageHighlighterCore(darkCard, 320, 120).hasHighlighterLeak, false);
 });
